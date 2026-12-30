@@ -2,7 +2,21 @@ import * as THREE from 'three';
 import type { FlightPhase } from '../core/stateMachine';
 import type { RocketSpec } from '../rockets/types';
 
-interface PooledParticle {
+interface PooledSmokeSprite {
+  active: boolean;
+  pos: THREE.Vector3;
+  vel: THREE.Vector3;
+  age: number;
+  maxAge: number;
+  startSize: number;
+  endSize: number;
+  peakOpacity: number;
+  rotation: number;
+  rotSpeed: number;
+  color: THREE.Color;
+}
+
+interface PooledSpark {
   active: boolean;
   pos: THREE.Vector3;
   vel: THREE.Vector3;
@@ -14,51 +28,94 @@ interface PooledParticle {
 }
 
 /**
- * Pooled GPU-friendly particle & shader effects system (zero per-frame allocations).
- * Covers: cryo-vapor wisps, pad deluge steam, supersonic-to-vacuum exhaust plumes,
- * retro RCS puffs, incandescent re-entry heat shield plasma + sparks, and splashdown spray.
+ * Generates a soft, organic, wispy multi-puff radial smoke/mist texture (zero hard edges!).
+ */
+function createWispySmokeTexture(): THREE.CanvasTexture {
+  const size = 256;
+  const canvas = document.createElement('canvas');
+  canvas.width = size;
+  canvas.height = size;
+  const ctx = canvas.getContext('2d')!;
+  ctx.clearRect(0, 0, size, size);
+
+  // Overlapping soft feathered puffs create an organic wispy cloud silhouette
+  const puffs = [
+    { x: 128, y: 128, r: 84, a: 0.36 },
+    { x: 96, y: 112, r: 58, a: 0.28 },
+    { x: 158, y: 118, r: 62, a: 0.26 },
+    { x: 118, y: 156, r: 56, a: 0.25 },
+    { x: 148, y: 152, r: 48, a: 0.22 },
+    { x: 128, y: 92, r: 46, a: 0.22 },
+  ];
+
+  for (const p of puffs) {
+    const grad = ctx.createRadialGradient(p.x, p.y, 0, p.x, p.y, p.r);
+    grad.addColorStop(0, `rgba(255, 255, 255, ${p.a})`);
+    grad.addColorStop(0.45, `rgba(246, 242, 236, ${p.a * 0.52})`);
+    grad.addColorStop(1, 'rgba(235, 230, 224, 0)');
+    ctx.fillStyle = grad;
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, p.r, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
+/**
+ * Pooled GPU-friendly particle & shader VFX system (zero per-frame heap allocations).
+ * Uses soft alpha-blended rotating wispy billboards for realistic cryogenic vapor,
+ * deluge steam, stage-sep mist, and ocean splashdown spray.
  */
 export class FlightEffects {
   public readonly root = new THREE.Group();
 
-  // Volumetric exhaust plume meshes attached directly beneath active engines
   public readonly plumeGroup = new THREE.Group();
   private plumeOuterMesh: THREE.Mesh;
   private plumeCoreMesh: THREE.Mesh;
   private plumeOuterMat: THREE.ShaderMaterial;
   private plumeCoreMat: THREE.ShaderMaterial;
 
-  // Glowing golden-orange re-entry plasma cone wrapping the capsule heat shield
   public readonly reentryGroup = new THREE.Group();
   private reentryMat: THREE.ShaderMaterial;
 
-  // Expanding ocean splashdown water rings
   private splashRingGroup = new THREE.Group();
   private splashRings: Array<{ mesh: THREE.Mesh; mat: THREE.MeshBasicMaterial; phase: number }> = [];
   private splashBurstActive = false;
 
-  // Pooled instanced smoke / steam / vapor / splash particles (220 soft spheres)
-  private readonly smokeCount = 220;
-  private smokeParticles: PooledParticle[] = [];
-  private smokeInstanced: THREE.InstancedMesh;
+  // Pooled soft wispy smoke/vapor billboards via custom Points ShaderMaterial (280 sprites)
+  private readonly smokeCount = 280;
+  private smokeParticles: PooledSmokeSprite[] = [];
+  private smokePositions: Float32Array;
+  private smokeSizes: Float32Array;
+  private smokeOpacities: Float32Array;
+  private smokeRotations: Float32Array;
+  private smokeColors: Float32Array;
+  private smokeGeometry: THREE.BufferGeometry;
+  private smokePoints: THREE.Points;
   private smokeCursor = 0;
 
-  // Pooled instanced additive flame / re-entry sparks (140 glowing streaks)
+  // Pooled instanced glowing exhaust & re-entry sparks (140 streaks)
   private readonly sparkCount = 140;
-  private sparkParticles: PooledParticle[] = [];
+  private sparkParticles: PooledSpark[] = [];
   private sparkInstanced: THREE.InstancedMesh;
   private sparkCursor = 0;
 
-  // Reusable scratch objects (zero per-frame heap allocations!)
+  // Scratch vectors & realistic golden-hour color palette
   private readonly dummy = new THREE.Object3D();
+  private readonly tmpPos = new THREE.Vector3();
+  private readonly tmpVel = new THREE.Vector3();
   private readonly tmpColor = new THREE.Color();
-  private readonly colorSteam = new THREE.Color(0xf1f5f9);
-  private readonly colorCryo = new THREE.Color(0xdbeafe);
-  private readonly colorFlameHot = new THREE.Color(0xfff1b8);
-  private readonly colorFlameMid = new THREE.Color(0xff7b1c);
-  private readonly colorVacPlume = new THREE.Color(0xc084fc);
-  private readonly colorPlasmaSpark = new THREE.Color(0xffa63d);
-  private readonly colorSplash = new THREE.Color(0xe0f2fe);
+
+  private readonly colorCryoGolden = new THREE.Color(0xefe6d8); // warm golden-backlit wispy cryo mist
+  private readonly colorDelugeSteam = new THREE.Color(0xf2e9dc);
+  private readonly colorFlameHot = new THREE.Color(0xfff0c4);
+  private readonly colorFlameMid = new THREE.Color(0xf27622);
+  private readonly colorVacPlume = new THREE.Color(0xb784e8);
+  private readonly colorPlasmaSpark = new THREE.Color(0xff9e3b);
+  private readonly colorSplashMist = new THREE.Color(0xdce6ec);
 
   private emitAccumSmoke = 0;
   private emitAccumSpark = 0;
@@ -71,14 +128,15 @@ export class FlightEffects {
     this.plumeOuterMat = new THREE.ShaderMaterial({
       transparent: true,
       depthWrite: false,
+      fog: false,
       blending: THREE.AdditiveBlending,
       side: THREE.DoubleSide,
       uniforms: {
         uTime: { value: 0 },
         uIntensity: { value: 0 },
         uVacuum: { value: 0 },
-        uColorInner: { value: new THREE.Color(0xfff4cc) },
-        uColorOuter: { value: new THREE.Color(0xff6b1a) },
+        uColorInner: { value: new THREE.Color(0xfff2cc) },
+        uColorOuter: { value: new THREE.Color(0xf26b1d) },
       },
       vertexShader: /* glsl */ `
         varying vec2 vUv;
@@ -89,10 +147,9 @@ export class FlightEffects {
         void main() {
           vUv = uv;
           vec3 p = position;
-          // Cone apex is at y = 0, expanding downward to y = -1
           float distDown = clamp(-p.y, 0.0, 1.0);
           float expand = 1.0 + distDown * (0.45 + uVacuum * 2.4);
-          float flicker = 1.0 + 0.06 * sin(uTime * 48.0 + distDown * 18.0);
+          float flicker = 1.0 + 0.055 * sin(uTime * 48.0 + distDown * 18.0);
           p.x *= expand * flicker;
           p.z *= expand * flicker;
 
@@ -112,10 +169,9 @@ export class FlightEffects {
         uniform vec3 uColorInner;
         uniform vec3 uColorOuter;
         void main() {
-          float distDown = 1.0 - vUv.y; // 0 at nozzle -> 1 at tail
+          float distDown = 1.0 - vUv.y;
           float edgeFade = pow(abs(dot(normalize(vNormal), normalize(vViewDir))), 0.85);
           float lengthFade = smoothstep(1.0, 0.08, distDown) * smoothstep(0.0, 0.06, distDown);
-          // Subtle mach-diamond pulses along jet
           float diamonds = 0.82 + 0.18 * sin(distDown * 28.0 - uTime * 38.0);
           vec3 col = mix(uColorInner, uColorOuter, smoothstep(0.05, 0.65, distDown));
           float alpha = edgeFade * lengthFade * diamonds * uIntensity * (0.92 - uVacuum * 0.25);
@@ -124,7 +180,6 @@ export class FlightEffects {
       `,
     });
 
-    // Open-ended tapered plume cylinder extending from y = 0 down to y = -1
     const outerGeo = new THREE.CylinderGeometry(0.85, 1.55, 1.0, 20, 12, true);
     outerGeo.translate(0, -0.5, 0);
     this.plumeOuterMesh = new THREE.Mesh(outerGeo, this.plumeOuterMat);
@@ -133,6 +188,7 @@ export class FlightEffects {
     this.plumeCoreMat = new THREE.ShaderMaterial({
       transparent: true,
       depthWrite: false,
+      fog: false,
       blending: THREE.AdditiveBlending,
       side: THREE.DoubleSide,
       uniforms: {
@@ -154,7 +210,7 @@ export class FlightEffects {
           float distDown = 1.0 - vUv.y;
           float pulse = 0.88 + 0.12 * sin(distDown * 36.0 - uTime * 52.0);
           float alpha = smoothstep(1.0, 0.0, distDown) * uIntensity * pulse;
-          gl_FragColor = vec4(vec3(1.0, 0.97, 0.88) * 1.8, alpha);
+          gl_FragColor = vec4(vec3(1.0, 0.96, 0.86) * 1.8, alpha);
         }
       `,
     });
@@ -171,6 +227,7 @@ export class FlightEffects {
     this.reentryMat = new THREE.ShaderMaterial({
       transparent: true,
       depthWrite: false,
+      fog: false,
       blending: THREE.AdditiveBlending,
       side: THREE.DoubleSide,
       uniforms: {
@@ -200,12 +257,11 @@ export class FlightEffects {
         uniform float uTime;
         uniform float uHeat;
         void main() {
-          // vUv.y = 0 at heat shield base -> 1 at upper wake edge
           float shieldHot = smoothstep(0.95, 0.08, vUv.y);
           float rim = pow(1.0 - abs(dot(normalize(vNormal), normalize(vViewDir))), 1.35);
           float shimmer = 0.8 + 0.2 * sin(vUv.x * 26.0 + uTime * 22.0) * cos(vUv.y * 14.0 - uTime * 18.0);
-          vec3 hotCore = vec3(1.0, 0.92, 0.55);
-          vec3 plasmaOrange = vec3(1.0, 0.36, 0.06);
+          vec3 hotCore = vec3(1.0, 0.92, 0.58);
+          vec3 plasmaOrange = vec3(0.98, 0.36, 0.08);
           vec3 col = mix(plasmaOrange, hotCore, smoothstep(0.55, 0.0, vUv.y));
           float alpha = shieldHot * (0.35 + 0.75 * rim) * shimmer * uHeat;
           gl_FragColor = vec4(col * 1.6, alpha);
@@ -213,7 +269,6 @@ export class FlightEffects {
       `,
     });
 
-    // Parabolic plasma shock shell wrapping around bottom heat shield and sweeping upward
     const shockPts = [
       new THREE.Vector2(0.01, -0.35),
       new THREE.Vector2(0.95, -0.25),
@@ -222,20 +277,19 @@ export class FlightEffects {
       new THREE.Vector2(2.25, 3.6),
       new THREE.Vector2(2.45, 5.4),
     ];
-    const shockGeo = new THREE.LatheGeometry(shockPts, 28);
-    const shockMesh = new THREE.Mesh(shockGeo, this.reentryMat);
+    const shockMesh = new THREE.Mesh(new THREE.LatheGeometry(shockPts, 28), this.reentryMat);
     this.reentryGroup.add(shockMesh);
     this.reentryGroup.visible = false;
     this.root.add(this.reentryGroup);
 
     // =========================================================================
-    // 3. SPLASHDOWN WATER-SPRAY RINGS (3 expanding concentric foam rings)
+    // 3. SPLASHDOWN WATER-SPRAY FOAM RINGS
     // =========================================================================
-    const ringGeo = new THREE.RingGeometry(0.85, 1.15, 32);
+    const ringGeo = new THREE.RingGeometry(0.85, 1.15, 36);
     ringGeo.rotateX(-Math.PI / 2);
     for (let i = 0; i < 3; i++) {
       const mat = new THREE.MeshBasicMaterial({
-        color: 0xe0f2fe,
+        color: 0xdbe6ec,
         transparent: true,
         opacity: 0,
         depthWrite: false,
@@ -250,18 +304,14 @@ export class FlightEffects {
     this.root.add(this.splashRingGroup);
 
     // =========================================================================
-    // 4. POOLED INSTANCED SMOKE / STEAM / SPLASH PARTICLES
+    // 4. POOLED SOFT WISPY SMOKE / CRYO VAPOR / DELUGE STEAM SPRITES
     // =========================================================================
-    const smokeGeo = new THREE.IcosahedronGeometry(1, 1);
-    const smokeMat = new THREE.MeshLambertMaterial({
-      color: 0xffffff,
-      transparent: true,
-      opacity: 0.72,
-      depthWrite: false,
-    });
-    this.smokeInstanced = new THREE.InstancedMesh(smokeGeo, smokeMat, this.smokeCount);
-    this.smokeInstanced.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
-    this.smokeInstanced.frustumCulled = false;
+    const smokeTex = createWispySmokeTexture();
+    this.smokePositions = new Float32Array(this.smokeCount * 3);
+    this.smokeSizes = new Float32Array(this.smokeCount);
+    this.smokeOpacities = new Float32Array(this.smokeCount);
+    this.smokeRotations = new Float32Array(this.smokeCount);
+    this.smokeColors = new Float32Array(this.smokeCount * 3);
 
     for (let i = 0; i < this.smokeCount; i++) {
       this.smokeParticles.push({
@@ -270,27 +320,86 @@ export class FlightEffects {
         vel: new THREE.Vector3(),
         age: 0,
         maxAge: 1,
-        startScale: 1,
-        endScale: 2,
+        startSize: 2,
+        endSize: 6,
+        peakOpacity: 0.45,
+        rotation: 0,
+        rotSpeed: 0,
         color: new THREE.Color(0xffffff),
       });
-      this.dummy.scale.setScalar(0);
-      this.dummy.updateMatrix();
-      this.smokeInstanced.setMatrixAt(i, this.dummy.matrix);
-      this.smokeInstanced.setColorAt(i, this.colorSteam);
+      this.smokeOpacities[i] = 0;
+      this.smokeSizes[i] = 0;
     }
-    this.root.add(this.smokeInstanced);
+
+    this.smokeGeometry = new THREE.BufferGeometry();
+    this.smokeGeometry.setAttribute('position', new THREE.BufferAttribute(this.smokePositions, 3));
+    this.smokeGeometry.setAttribute('aSize', new THREE.BufferAttribute(this.smokeSizes, 1));
+    this.smokeGeometry.setAttribute('aOpacity', new THREE.BufferAttribute(this.smokeOpacities, 1));
+    this.smokeGeometry.setAttribute('aRotation', new THREE.BufferAttribute(this.smokeRotations, 1));
+    this.smokeGeometry.setAttribute('aColor', new THREE.BufferAttribute(this.smokeColors, 3));
+
+    const smokeShaderMat = new THREE.ShaderMaterial({
+      transparent: true,
+      depthWrite: false,
+      uniforms: {
+        uMap: { value: smokeTex },
+        uPixelRatio: { value: Math.min(window.devicePixelRatio || 1, 2) },
+      },
+      vertexShader: /* glsl */ `
+        attribute float aSize;
+        attribute float aOpacity;
+        attribute float aRotation;
+        attribute vec3 aColor;
+        varying float vOpacity;
+        varying float vRotation;
+        varying vec3 vColor;
+        uniform float uPixelRatio;
+
+        void main() {
+          vOpacity = aOpacity;
+          vRotation = aRotation;
+          vColor = aColor;
+          vec4 mvPosition = modelViewMatrix * vec4(position, 1.0);
+          float dist = max(1.0, -mvPosition.z);
+          gl_PointSize = clamp((aSize * 520.0 * uPixelRatio) / dist, 0.0, 320.0);
+          gl_Position = projectionMatrix * mvPosition;
+        }
+      `,
+      fragmentShader: /* glsl */ `
+        uniform sampler2D uMap;
+        varying float vOpacity;
+        varying float vRotation;
+        varying vec3 vColor;
+
+        void main() {
+          if (vOpacity <= 0.002) discard;
+          vec2 centered = gl_PointCoord - vec2(0.5);
+          float c = cos(vRotation);
+          float s = sin(vRotation);
+          vec2 rotated = vec2(c * centered.x - s * centered.y, s * centered.x + c * centered.y) + vec2(0.5);
+          vec4 tex = texture2D(uMap, rotated);
+          float alpha = tex.a * vOpacity;
+          if (alpha <= 0.004) discard;
+          gl_FragColor = vec4(tex.rgb * vColor, alpha);
+        }
+      `,
+    });
+
+    this.smokePoints = new THREE.Points(this.smokeGeometry, smokeShaderMat);
+    this.smokePoints.frustumCulled = false;
+    this.root.add(this.smokePoints);
 
     // =========================================================================
     // 5. POOLED INSTANCED GLOWING EXHAUST / RE-ENTRY SPARKS
     // =========================================================================
-    const sparkGeo = new THREE.OctahedronGeometry(0.45, 0);
+    const sparkGeo = new THREE.OctahedronGeometry(0.42, 0);
     const sparkMat = new THREE.MeshBasicMaterial({
       color: 0xffffff,
       transparent: true,
-      opacity: 0.9,
+      opacity: 0.88,
       blending: THREE.AdditiveBlending,
       depthWrite: false,
+      fog: false,
     });
     this.sparkInstanced = new THREE.InstancedMesh(sparkGeo, sparkMat, this.sparkCount);
     this.sparkInstanced.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
@@ -319,8 +428,9 @@ export class FlightEffects {
     pos: THREE.Vector3,
     vel: THREE.Vector3,
     maxAge: number,
-    startScale: number,
-    endScale: number,
+    startSize: number,
+    endSize: number,
+    peakOpacity: number,
     color: THREE.Color
   ): void {
     const p = this.smokeParticles[this.smokeCursor];
@@ -330,8 +440,11 @@ export class FlightEffects {
     p.vel.copy(vel);
     p.age = 0;
     p.maxAge = maxAge;
-    p.startScale = startScale;
-    p.endScale = endScale;
+    p.startSize = startSize;
+    p.endSize = endSize;
+    p.peakOpacity = peakOpacity;
+    p.rotation = Math.random() * Math.PI * 2;
+    p.rotSpeed = (Math.random() - 0.5) * 0.7;
     p.color.copy(color);
   }
 
@@ -356,33 +469,29 @@ export class FlightEffects {
   }
 
   public triggerStageSepFlash(yPos: number): void {
-    const pos = new THREE.Vector3();
-    const vel = new THREE.Vector3();
-    for (let i = 0; i < 24; i++) {
-      const a = (i / 24) * Math.PI * 2;
+    for (let i = 0; i < 22; i++) {
+      const a = (i / 22) * Math.PI * 2;
       const spd = 4 + Math.random() * 5;
-      pos.set(Math.cos(a) * 1.5, yPos, Math.sin(a) * 1.5);
-      vel.set(Math.cos(a) * spd, (Math.random() - 0.5) * 3, Math.sin(a) * spd);
-      this.spawnSmoke(pos, vel, 0.75 + Math.random() * 0.45, 0.45, 1.85, this.colorCryo);
+      this.tmpPos.set(Math.cos(a) * 1.5, yPos, Math.sin(a) * 1.5);
+      this.tmpVel.set(Math.cos(a) * spd, (Math.random() - 0.5) * 3, Math.sin(a) * spd);
+      this.spawnSmoke(this.tmpPos, this.tmpVel, 0.85 + Math.random() * 0.4, 2.2, 7.5, 0.55, this.colorCryoGolden);
     }
     for (let i = 0; i < 16; i++) {
       const a = Math.random() * Math.PI * 2;
-      pos.set(Math.cos(a) * 1.5, yPos, Math.sin(a) * 1.5);
-      vel.set(Math.cos(a) * 9, (Math.random() - 0.5) * 4, Math.sin(a) * 9);
-      this.spawnSpark(pos, vel, 0.35 + Math.random() * 0.25, 0.55, 0.05, this.colorFlameHot);
+      this.tmpPos.set(Math.cos(a) * 1.5, yPos, Math.sin(a) * 1.5);
+      this.tmpVel.set(Math.cos(a) * 9, (Math.random() - 0.5) * 4, Math.sin(a) * 9);
+      this.spawnSpark(this.tmpPos, this.tmpVel, 0.35 + Math.random() * 0.25, 0.55, 0.05, this.colorFlameHot);
     }
   }
 
   public triggerSplashdownBurst(): void {
     this.splashBurstActive = true;
-    const pos = new THREE.Vector3();
-    const vel = new THREE.Vector3();
-    for (let i = 0; i < 36; i++) {
-      const a = (i / 36) * Math.PI * 2 + Math.random() * 0.2;
-      const spd = 3.5 + Math.random() * 5.5;
-      pos.set(Math.cos(a) * 1.4, -0.2, Math.sin(a) * 1.4);
-      vel.set(Math.cos(a) * spd, 4.5 + Math.random() * 5.5, Math.sin(a) * spd);
-      this.spawnSmoke(pos, vel, 0.9 + Math.random() * 0.6, 0.45, 1.4, this.colorSplash);
+    for (let i = 0; i < 38; i++) {
+      const a = (i / 38) * Math.PI * 2 + Math.random() * 0.2;
+      const spd = 3.2 + Math.random() * 5.2;
+      this.tmpPos.set(Math.cos(a) * 1.4, -0.15, Math.sin(a) * 1.4);
+      this.tmpVel.set(Math.cos(a) * spd, 4.2 + Math.random() * 5.0, Math.sin(a) * spd);
+      this.spawnSmoke(this.tmpPos, this.tmpVel, 1.0 + Math.random() * 0.65, 2.4, 6.2, 0.58, this.colorSplashMist);
     }
   }
 
@@ -391,13 +500,14 @@ export class FlightEffects {
     this.splashRingGroup.visible = false;
     this.plumeGroup.visible = false;
     this.reentryGroup.visible = false;
+
     for (let i = 0; i < this.smokeCount; i++) {
       this.smokeParticles[i].active = false;
-      this.dummy.scale.setScalar(0);
-      this.dummy.updateMatrix();
-      this.smokeInstanced.setMatrixAt(i, this.dummy.matrix);
+      this.smokeOpacities[i] = 0;
+      this.smokeSizes[i] = 0;
     }
-    this.smokeInstanced.instanceMatrix.needsUpdate = true;
+    this.smokeGeometry.attributes.aOpacity.needsUpdate = true;
+    this.smokeGeometry.attributes.aSize.needsUpdate = true;
 
     for (let i = 0; i < this.sparkCount; i++) {
       this.sparkParticles[i].active = false;
@@ -426,7 +536,8 @@ export class FlightEffects {
     const vacuumFactor = THREE.MathUtils.clamp((altitudeMeters - 16_000) / 52_000, 0, 1);
 
     // 1. Update volumetric supersonic -> vacuum exhaust plume
-    const showPlume = throttle > 0.02 && (phase === 'COUNTDOWN' || phase === 'STAGE1_ASCENT' || phase === 'STAGE2_ASCENT');
+    const showPlume =
+      throttle > 0.02 && (phase === 'COUNTDOWN' || phase === 'STAGE1_ASCENT' || phase === 'STAGE2_ASCENT');
     this.plumeGroup.visible = showPlume;
     if (showPlume) {
       this.plumeGroup.position.set(0, activePlumeY, 0);
@@ -440,20 +551,19 @@ export class FlightEffects {
       this.plumeOuterMat.uniforms.uIntensity.value = throttle;
       this.plumeOuterMat.uniforms.uVacuum.value = vacuumFactor;
 
-      // Stage 1 kerolox gold-orange vs Stage 2 hydrolox violet-amber vacuum glow!
       if (isStage2) {
         this.plumeOuterMat.uniforms.uColorInner.value.setHex(0xffe6cc);
-        this.plumeOuterMat.uniforms.uColorOuter.value.setHex(0xa855f7);
+        this.plumeOuterMat.uniforms.uColorOuter.value.setHex(0xa36be8);
       } else {
-        this.plumeOuterMat.uniforms.uColorInner.value.setHex(0xfff4c2);
-        this.plumeOuterMat.uniforms.uColorOuter.value.setHex(0xff6b1a);
+        this.plumeOuterMat.uniforms.uColorInner.value.setHex(0xfff2c6);
+        this.plumeOuterMat.uniforms.uColorOuter.value.setHex(0xf26b1d);
       }
 
       this.plumeCoreMat.uniforms.uTime.value = timeSec;
       this.plumeCoreMat.uniforms.uIntensity.value = throttle * (isStage2 ? 0.8 : 1.0);
     }
 
-    // 2. Update glowing golden-orange re-entry plasma cone
+    // 2. Update glowing re-entry plasma bow shock
     this.reentryGroup.visible = reentryHeat > 0.02;
     if (this.reentryGroup.visible) {
       this.reentryGroup.position.set(0, 0, 0);
@@ -461,141 +571,177 @@ export class FlightEffects {
       this.reentryMat.uniforms.uHeat.value = reentryHeat;
     }
 
-    // 3. Emit pad cryo-vapor wisps on PAD_IDLE & early COUNTDOWN
-    const pos = new THREE.Vector3();
-    const vel = new THREE.Vector3();
+    // 3. Emit delicate golden-backlit wispy cryogenic vapor off the LOX vent port on PAD_IDLE
     if (phase === 'PAD_IDLE' || phase === 'COUNTDOWN') {
-      this.emitAccumCryo += dt * 7;
+      this.emitAccumCryo += dt * 16;
       while (this.emitAccumCryo >= 1) {
         this.emitAccumCryo -= 1;
-        pos.set(1.75, 11 + Math.random() * 6, (Math.random() - 0.5) * 0.6);
-        vel.set(1.4 + Math.random() * 1.1, 0.5 + Math.random() * 0.6, (Math.random() - 0.5) * 0.8);
-        this.spawnSmoke(pos, vel, 1.8 + Math.random() * 0.9, 0.35, 1.85, this.colorCryo);
+        this.tmpPos.set(1.65, 13.8 + (Math.random() - 0.5) * 1.4, (Math.random() - 0.5) * 0.4);
+        this.tmpVel.set(2.1 + Math.random() * 1.4, -0.45 + Math.random() * 0.65, (Math.random() - 0.5) * 0.7);
+        this.spawnSmoke(
+          this.tmpPos,
+          this.tmpVel,
+          2.0 + Math.random() * 1.1,
+          1.4,
+          6.8,
+          0.34,
+          this.colorCryoGolden
+        );
       }
     }
 
-    // 4. Emit billowing deluge steam & fiery exhaust particles!
+    // 4. Emit billowing golden-hour deluge steam & exhaust plumes
     if (showPlume) {
-      // Intense white pad deluge steam billowing sideways out of flame trench below 75m!
-      if (altitudeMeters < 75) {
-        const padFactor = 1 - altitudeMeters / 75;
-        this.emitAccumSmoke += dt * (75 * throttle * padFactor);
+      if (altitudeMeters < 85) {
+        const padFactor = 1 - altitudeMeters / 85;
+        this.emitAccumSmoke += dt * (85 * throttle * padFactor);
         while (this.emitAccumSmoke >= 1) {
           this.emitAccumSmoke -= 1;
           const a = Math.random() * Math.PI * 2;
-          const outSpeed = 7 + Math.random() * 14;
-          pos.set(Math.cos(a) * 1.5, -altitudeMeters + 0.2, Math.sin(a) * 1.5);
-          vel.set(Math.cos(a) * outSpeed, 1.8 + Math.random() * 4.5, Math.sin(a) * outSpeed);
-          this.spawnSmoke(pos, vel, 1.3 + Math.random() * 0.9, 1.1, 4.4, this.colorSteam);
+          const outSpeed = 7.5 + Math.random() * 14;
+          this.tmpPos.set(Math.cos(a) * 1.6, -altitudeMeters + 0.3, Math.sin(a) * 1.6);
+          this.tmpVel.set(Math.cos(a) * outSpeed, 2.0 + Math.random() * 4.5, Math.sin(a) * outSpeed);
+          this.spawnSmoke(
+            this.tmpPos,
+            this.tmpVel,
+            1.6 + Math.random() * 1.0,
+            4.5,
+            18.0,
+            0.52,
+            this.colorDelugeSteam
+          );
         }
       } else if (!isStage2 && altitudeMeters < 22_000) {
-        // High-altitude contrail/exhaust smoke puff behind Stage 1
-        this.emitAccumSmoke += dt * (36 * throttle);
+        this.emitAccumSmoke += dt * (44 * throttle);
         while (this.emitAccumSmoke >= 1) {
           this.emitAccumSmoke -= 1;
-          pos.set((Math.random() - 0.5) * 1.6, activePlumeY - 3.5, (Math.random() - 0.5) * 1.6);
-          vel.set((Math.random() - 0.5) * 4, -26 - Math.random() * 16, (Math.random() - 0.5) * 4);
-          this.spawnSmoke(pos, vel, 0.8 + Math.random() * 0.5, 0.9, 3.2, this.colorSteam);
+          this.tmpPos.set((Math.random() - 0.5) * 1.5, activePlumeY - 3.5, (Math.random() - 0.5) * 1.5);
+          this.tmpVel.set((Math.random() - 0.5) * 3.5, -24 - Math.random() * 16, (Math.random() - 0.5) * 3.5);
+          this.spawnSmoke(
+            this.tmpPos,
+            this.tmpVel,
+            0.9 + Math.random() * 0.55,
+            4.2,
+            14.5,
+            0.38,
+            this.colorDelugeSteam
+          );
         }
       }
 
-      // Bright glowing exhaust sparks streaking downward
-      this.emitAccumSpark += dt * (isStage2 ? 32 : 55) * throttle;
+      // Bright exhaust sparks
+      this.emitAccumSpark += dt * (isStage2 ? 32 : 52) * throttle;
       while (this.emitAccumSpark >= 1) {
         this.emitAccumSpark -= 1;
         const spread = isStage2 ? 1.4 : 1.15;
-        pos.set((Math.random() - 0.5) * spread, activePlumeY - 0.5, (Math.random() - 0.5) * spread);
-        vel.set((Math.random() - 0.5) * 5, -24 - Math.random() * 20, (Math.random() - 0.5) * 5);
+        this.tmpPos.set((Math.random() - 0.5) * spread, activePlumeY - 0.5, (Math.random() - 0.5) * spread);
+        this.tmpVel.set((Math.random() - 0.5) * 5, -24 - Math.random() * 20, (Math.random() - 0.5) * 5);
         this.spawnSpark(
-          pos,
-          vel,
+          this.tmpPos,
+          this.tmpVel,
           0.32 + Math.random() * 0.22,
-          isStage2 ? 0.65 : 0.85,
+          isStage2 ? 0.65 : 0.82,
           0.08,
           isStage2 ? this.colorVacPlume : Math.random() > 0.4 ? this.colorFlameHot : this.colorFlameMid
         );
       }
     }
 
-    // 5. Emit crisp white RCS retro-thruster puffs on LAND tap
+    // 5. Cold-gas RCS thruster wisps on LAND tap
     if (retroBurstActive) {
-      this.emitAccumSmoke += dt * 32;
+      this.emitAccumSmoke += dt * 36;
       while (this.emitAccumSmoke >= 1) {
         this.emitAccumSmoke -= 1;
         const a = Math.floor(Math.random() * 4) * (Math.PI / 2);
-        pos.set(Math.cos(a) * 1.5, 1.2, Math.sin(a) * 1.5);
-        vel.set(Math.cos(a) * 6.5, 2.5, Math.sin(a) * 6.5);
-        this.spawnSmoke(pos, vel, 0.55, 0.22, 0.95, this.colorCryo);
+        this.tmpPos.set(Math.cos(a) * 1.5, 1.2, Math.sin(a) * 1.5);
+        this.tmpVel.set(Math.cos(a) * 6.5, 2.5, Math.sin(a) * 6.5);
+        this.spawnSmoke(this.tmpPos, this.tmpVel, 0.55, 1.0, 4.2, 0.45, this.colorCryoGolden);
       }
     }
 
-    // 6. Emit trailing glowing orange re-entry plasma sparks streaking UP past the capsule!
+    // 6. Re-entry plasma embers streaking upward past the dark obsidian capsule
     if (reentryHeat > 0.08) {
       this.emitAccumSpark += dt * (75 * reentryHeat);
       while (this.emitAccumSpark >= 1) {
         this.emitAccumSpark -= 1;
         const a = Math.random() * Math.PI * 2;
         const r = 1.4 + Math.random() * 0.6;
-        pos.set(Math.cos(a) * r, 0.1 + Math.random() * 0.5, Math.sin(a) * r);
-        vel.set(Math.cos(a) * (1.8 + Math.random() * 2.4), 16 + Math.random() * 14, Math.sin(a) * (1.8 + Math.random() * 2.4));
+        this.tmpPos.set(Math.cos(a) * r, 0.1 + Math.random() * 0.5, Math.sin(a) * r);
+        this.tmpVel.set(
+          Math.cos(a) * (1.8 + Math.random() * 2.4),
+          16 + Math.random() * 14,
+          Math.sin(a) * (1.8 + Math.random() * 2.4)
+        );
         this.spawnSpark(
-          pos,
-          vel,
+          this.tmpPos,
+          this.tmpVel,
           0.42 + Math.random() * 0.35,
-          0.52,
+          0.5,
           0.06,
           Math.random() > 0.3 ? this.colorPlasmaSpark : this.colorFlameHot
         );
       }
     }
 
-    // 7. Animate expanding splashdown water rings while bobbing in ocean
+    // 7. Concentric splashdown water-foam rings
     if (phase === 'LANDED' && this.splashBurstActive) {
       this.splashRingGroup.visible = true;
       for (const ring of this.splashRings) {
         ring.phase = (ring.phase + dt * 0.42) % 1;
         const s = 1.5 + ring.phase * 7.8;
         ring.mesh.scale.set(s, 1, s);
-        ring.mat.opacity = Math.sin(ring.phase * Math.PI) * 0.62;
+        ring.mat.opacity = Math.sin(ring.phase * Math.PI) * 0.55;
       }
     } else {
       this.splashRingGroup.visible = false;
     }
 
-    // 8. Integrate pooled smoke instances
+    // 8. Integrate soft wispy smoke billboards
     for (let i = 0; i < this.smokeCount; i++) {
       const p = this.smokeParticles[i];
-      if (!p.active) continue;
+      if (!p.active) {
+        this.smokeOpacities[i] = 0;
+        continue;
+      }
       p.age += dt;
       if (p.age >= p.maxAge) {
         p.active = false;
-        this.dummy.scale.setScalar(0);
-        this.dummy.updateMatrix();
-        this.smokeInstanced.setMatrixAt(i, this.dummy.matrix);
+        this.smokeOpacities[i] = 0;
+        this.smokeSizes[i] = 0;
         continue;
       }
+
       p.pos.addScaledVector(p.vel, dt);
-      // Gentle buoyancy/drag damping
-      p.vel.multiplyScalar(Math.max(0, 1 - dt * 1.15));
+      p.vel.multiplyScalar(Math.max(0, 1 - dt * 0.95));
       if (phase === 'LANDED') {
-        p.vel.y -= 9.8 * dt; // splash droplets arc nicely back into ocean
+        p.vel.y -= 8.5 * dt;
       }
+      p.rotation += p.rotSpeed * dt;
 
       const t = p.age / p.maxAge;
-      const fadeScale = t < 0.7 ? THREE.MathUtils.lerp(p.startScale, p.endScale, t / 0.7) : THREE.MathUtils.lerp(p.endScale, 0.01, (t - 0.7) / 0.3);
-      this.dummy.position.copy(p.pos);
-      this.dummy.rotation.set(t * 2, t * 1.5, 0);
-      this.dummy.scale.setScalar(Math.max(0.001, fadeScale));
-      this.dummy.updateMatrix();
-      this.smokeInstanced.setMatrixAt(i, this.dummy.matrix);
-      this.smokeInstanced.setColorAt(i, p.color);
-    }
-    this.smokeInstanced.instanceMatrix.needsUpdate = true;
-    if (this.smokeInstanced.instanceColor) {
-      this.smokeInstanced.instanceColor.needsUpdate = true;
+      const size = THREE.MathUtils.lerp(p.startSize, p.endSize, Math.pow(t, 0.72));
+      // Smooth fade-in then long organic wispy fade-out
+      const fadeIn = Math.min(1, t / 0.16);
+      const fadeOut = Math.pow(1 - t, 1.35);
+
+      this.smokePositions[i * 3] = p.pos.x;
+      this.smokePositions[i * 3 + 1] = p.pos.y;
+      this.smokePositions[i * 3 + 2] = p.pos.z;
+      this.smokeSizes[i] = size;
+      this.smokeOpacities[i] = p.peakOpacity * fadeIn * fadeOut;
+      this.smokeRotations[i] = p.rotation;
+      this.smokeColors[i * 3] = p.color.r;
+      this.smokeColors[i * 3 + 1] = p.color.g;
+      this.smokeColors[i * 3 + 2] = p.color.b;
     }
 
-    // 9. Integrate pooled spark instances
+    this.smokeGeometry.attributes.position.needsUpdate = true;
+    this.smokeGeometry.attributes.aSize.needsUpdate = true;
+    this.smokeGeometry.attributes.aOpacity.needsUpdate = true;
+    this.smokeGeometry.attributes.aRotation.needsUpdate = true;
+    this.smokeGeometry.attributes.aColor.needsUpdate = true;
+
+    // 9. Integrate glowing sparks
     for (let i = 0; i < this.sparkCount; i++) {
       const p = this.sparkParticles[i];
       if (!p.active) continue;
@@ -612,7 +758,7 @@ export class FlightEffects {
       const s = THREE.MathUtils.lerp(p.startScale, p.endScale, t);
       this.dummy.position.copy(p.pos);
       this.dummy.rotation.set(0, 0, 0);
-      this.dummy.scale.set(s * 0.55, s * 2.2, s * 0.55); // elongated streaking spark
+      this.dummy.scale.set(s * 0.55, s * 2.2, s * 0.55);
       this.dummy.updateMatrix();
       this.sparkInstanced.setMatrixAt(i, this.dummy.matrix);
       this.tmpColor.copy(p.color).multiplyScalar(1 - t * 0.5);

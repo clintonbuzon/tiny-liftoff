@@ -37,13 +37,6 @@ Every decision must pass the **4-year-old test**:
 ## 5. Build, Verification & CI Standards
 
 - Read [`GAME_DESIGN.md`](./GAME_DESIGN.md) and [`ARCHITECTURE.md`](./ARCHITECTURE.md) before writing code.
-- Always run TypeScript type-check (`npm run typecheck`) and production web build (`npm run build`) before committing.
-- **Visual QA in browser:** Before finishing V1 or major visual edits, start the Vite dev/preview server and visually test the live 3D game on a **mobile portrait viewport (~390×844)** verifying:
-  - Zero console/runtime errors
-  - Launchpad 3D rocket renders centered with clean lighting & swipe orbit
-  - Full automated/interactive flight progression: `LAUNCH` -> `STAGE 1` -> `STAGE 2` -> `ORBIT` -> `LAND` -> `PARACHUTE` -> `TOUCHDOWN` -> `RESET`
-- Keep `.github/workflows/android-ci.yml` green so every push to `main` outputs a downloadable debug Android `.apk` artifact.
-
-## 6. Context Health Indicator
-
-At the end of every substantive reply while working in this repo, include a concise 1-line estimated context health note (e.g., `Context: ~35% est. · Low — Stay in thread`) and recommend starting a fresh thread once context reaches ~70%+.
+- Always run TypeScript type-check (`npm run typecheck`), production web build (`npm run build`), and Capacitor sync (`npx cap sync android`) before committing.
+- Skip mobile browser QA for now—the user tests changes directly by downloading and playing the Android `.apk` artifact.
+- Keep `.github/workflows/android-ci.yml` fast and green so every push to `main` outputs a downloadable debug Android `.apk` artifact.

@@ -8,36 +8,36 @@ export interface HudCallbacks {
 const ICONS = {
   launch: `<svg viewBox="0 0 48 48" fill="none" aria-hidden="true">
     <path d="M24 5C18 11 16 19 16 27H32C32 19 30 11 24 5Z" fill="currentColor"/>
-    <circle cx="24" cy="18" r="3.6" fill="#0f172a"/>
-    <path d="M16 23L9 30V35L16 32V23Z" fill="currentColor" opacity="0.9"/>
-    <path d="M32 23L39 30V35L32 32V23Z" fill="currentColor" opacity="0.9"/>
-    <path d="M20 31H28L26.5 42L24 38.5L21.5 42L20 31Z" fill="#fde047"/>
+    <circle cx="24" cy="18" r="3.6" fill="#18202c"/>
+    <path d="M16 23L9 30V35L16 32V23Z" fill="currentColor" opacity="0.86"/>
+    <path d="M32 23L39 30V35L32 32V23Z" fill="currentColor" opacity="0.86"/>
+    <path d="M20 31H28L26.5 42L24 38.5L21.5 42L20 31Z" fill="#f2c47c"/>
   </svg>`,
 
   stage: `<svg viewBox="0 0 48 48" fill="none" aria-hidden="true">
     <path d="M24 4L18 14V20H30V14L24 4Z" fill="currentColor"/>
-    <path d="M17 29H31V41H17V29Z" fill="currentColor" opacity="0.72"/>
-    <path d="M11 24.5H37" stroke="#fef08a" stroke-width="3.2" stroke-linecap="round" stroke-dasharray="5 4"/>
-    <path d="M24 22V14M20 17L24 13L28 17" stroke="#0f172a" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M17 29H31V41H17V29Z" fill="currentColor" opacity="0.68"/>
+    <path d="M11 24.5H37" stroke="#f2cf8d" stroke-width="3.2" stroke-linecap="round" stroke-dasharray="5 4"/>
+    <path d="M24 22V14M20 17L24 13L28 17" stroke="#18202c" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
   </svg>`,
 
   land: `<svg viewBox="0 0 48 48" fill="none" aria-hidden="true">
-    <circle cx="24" cy="30" r="13" fill="#2563eb" stroke="currentColor" stroke-width="2.5"/>
-    <path d="M16 28C19 25 22 26 24 29C26 32 30 31 33 27" stroke="#4ade80" stroke-width="4" stroke-linecap="round"/>
+    <circle cx="24" cy="30" r="13" fill="#234f7d" stroke="currentColor" stroke-width="2.5"/>
+    <path d="M16 28C19 25 22 26 24 29C26 32 30 31 33 27" stroke="#6ea378" stroke-width="4" stroke-linecap="round"/>
     <path d="M24 5V21M17 15L24 22L31 15" stroke="currentColor" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
   </svg>`,
 
   parachute: `<svg viewBox="0 0 48 48" fill="none" aria-hidden="true">
     <path d="M7 22C7 12.6 14.6 6 24 6C33.4 6 41 12.6 41 22H7Z" fill="currentColor"/>
-    <path d="M16 22C16 12.6 19.5 6 24 6C28.5 6 32 12.6 32 22H16Z" fill="#f97316"/>
+    <path d="M16 22C16 12.6 19.5 6 24 6C28.5 6 32 12.6 32 22H16Z" fill="#c45c2c"/>
     <path d="M10 22L24 36M18 22L24 36M30 22L24 36M38 22L24 36" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/>
-    <path d="M19 36H29L27 43H21L19 36Z" fill="#f8fafc"/>
+    <path d="M19 36H29L27 43H21L19 36Z" fill="#ebe7e0"/>
   </svg>`,
 
   reset: `<svg viewBox="0 0 48 48" fill="none" aria-hidden="true">
     <path d="M36.5 24A12.5 12.5 0 1 1 32 14.2" stroke="currentColor" stroke-width="4.2" stroke-linecap="round"/>
     <path d="M33 7V16H24" stroke="currentColor" stroke-width="4.2" stroke-linecap="round" stroke-linejoin="round"/>
-    <path d="M24 18L20 26H28L24 18Z" fill="#fde047"/>
+    <path d="M24 18L20 26H28L24 18Z" fill="#f2c47c"/>
   </svg>`,
 
   soundOn: `<svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
