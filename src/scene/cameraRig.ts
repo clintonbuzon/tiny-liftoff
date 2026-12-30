@@ -7,9 +7,7 @@ export class CameraRig {
   private camera: THREE.PerspectiveCamera;
   private desiredTarget = new THREE.Vector3(0, 15.2, 0);
   private currentTarget = new THREE.Vector3(0, 15.2, 0);
-  private desiredDistance = 54;
-  private userZoomOverride = false;
-  private lastPhase: FlightPhase = 'PAD_IDLE';
+  private userAdjustedCamera = false;
   private shakeTime = 0;
   private lastShakeOffset = new THREE.Vector3();
 
@@ -18,48 +16,72 @@ export class CameraRig {
     this.controls = new OrbitControls(camera, domElement);
     this.controls.enableDamping = true;
     this.controls.dampingFactor = 0.08;
-    this.controls.enablePan = false; // Always keep active rocket centered!
+    this.controls.enablePan = false; // Always keep active rocket centered
     this.controls.rotateSpeed = 0.82;
-    this.controls.zoomSpeed = 0.9;
-    this.controls.minDistance = 8;
-    this.controls.maxDistance = 120;
-    this.controls.minPolarAngle = 0.12;
-    this.controls.maxPolarAngle = Math.PI * 0.49;
+    this.controls.zoomSpeed = 1.15;
 
-    // 1-finger swipe = 360 orbit, 2-finger pinch = smooth zoom (no panning)
+    // Generous zoom range across EVERY phase so the player can inspect close-up bolts
+    // OR unzoom way out to admire the entire archipelago, landscape, and curved Earth globe!
+    this.controls.minDistance = 8;
+    this.controls.maxDistance = 1_400;
+    this.controls.minPolarAngle = 0.08;
+    this.controls.maxPolarAngle = Math.PI * 0.492;
+
     this.controls.touches = {
       ONE: THREE.TOUCH.ROTATE,
       TWO: THREE.TOUCH.DOLLY_ROTATE,
     };
 
-    // Detect if user manually pinched/wheeled to zoom so we respect their zoom within current phase
+    // Remember once the user manually touches/zooms so we NEVER snap or zoom back in!
     this.controls.addEventListener('start', () => {
-      this.userZoomOverride = true;
+      this.userAdjustedCamera = true;
     });
 
-    this.resetForPad();
+    this.initDefaultFraming();
   }
 
-  public resetForPad(): void {
-    this.lastPhase = 'PAD_IDLE';
-    this.userZoomOverride = false;
+  private getDefaultScenicDistance(): number {
     const isPortrait = window.innerWidth < window.innerHeight;
-    this.desiredDistance = isPortrait ? 58 : 48;
+    // Much wider scenic default distance so rocket, tower, surrounding islands, and curved horizon shine immediately
+    return isPortrait ? 108 : 88;
+  }
+
+  private initDefaultFraming(): void {
+    const r = this.getDefaultScenicDistance();
     this.desiredTarget.set(0, 15.2, 0);
     this.currentTarget.copy(this.desiredTarget);
     this.controls.target.copy(this.currentTarget);
-    this.controls.minDistance = 12;
-    this.controls.maxDistance = 110;
-    this.controls.maxPolarAngle = Math.PI * 0.485;
+    this.controls.maxPolarAngle = Math.PI * 0.492;
 
-    // Heroic 3/4 coastal angle showing rocket center-screen + red/white tower on the left
-    const az = 0.5;
-    const polar = 1.38;
-    const r = this.desiredDistance;
+    const az = 0.52;
+    const polar = 1.32;
     this.camera.position.set(
       this.currentTarget.x + r * Math.sin(polar) * Math.sin(az),
       this.currentTarget.y + r * Math.cos(polar),
       this.currentTarget.z + r * Math.sin(polar) * Math.cos(az)
+    );
+    this.lastShakeOffset.set(0, 0, 0);
+    this.controls.update();
+  }
+
+  public resetForPad(): void {
+    // Preserve the user's chosen zoom distance if they adjusted it; only recenter smoothly on the full rocket!
+    const currentOffset = this.camera.position.clone().sub(this.controls.target);
+    const preservedDist = this.userAdjustedCamera
+      ? THREE.MathUtils.clamp(currentOffset.length(), this.controls.minDistance, this.controls.maxDistance)
+      : this.getDefaultScenicDistance();
+
+    this.desiredTarget.set(0, 15.2, 0);
+    this.currentTarget.copy(this.desiredTarget);
+    this.controls.target.copy(this.currentTarget);
+    this.controls.maxPolarAngle = Math.PI * 0.492;
+
+    const az = 0.52;
+    const polar = 1.32;
+    this.camera.position.set(
+      this.currentTarget.x + preservedDist * Math.sin(polar) * Math.sin(az),
+      this.currentTarget.y + preservedDist * Math.cos(polar),
+      this.currentTarget.z + preservedDist * Math.sin(polar) * Math.cos(az)
     );
     this.lastShakeOffset.set(0, 0, 0);
     this.controls.update();
@@ -71,96 +93,40 @@ export class CameraRig {
     activeCenterY: number,
     rumbleIntensity: number
   ): void {
-    // Remove previous frame's additive micro-shake before OrbitControls reads camera position
+    // Remove previous frame's micro-shake before OrbitControls updates
     this.camera.position.sub(this.lastShakeOffset);
     this.controls.target.sub(this.lastShakeOffset);
 
-    const isPortrait = window.innerWidth < window.innerHeight;
-
-    // Smoothly adapt default framing distance & polar angle limits on phase transitions
-    if (phase !== this.lastPhase) {
-      this.lastPhase = phase;
-      this.userZoomOverride = false;
-
-      switch (phase) {
-        case 'PAD_IDLE':
-        case 'COUNTDOWN':
-          this.desiredDistance = isPortrait ? 58 : 48;
-          this.controls.minDistance = 12;
-          this.controls.maxDistance = 110;
-          break;
-        case 'STAGE1_ASCENT':
-          this.desiredDistance = isPortrait ? 66 : 54;
-          this.controls.minDistance = 14;
-          this.controls.maxDistance = 125;
-          break;
-        case 'STAGE2_ASCENT':
-          this.desiredDistance = isPortrait ? 40 : 32;
-          this.controls.minDistance = 10;
-          this.controls.maxDistance = 95;
-          break;
-        case 'ORBIT':
-          this.desiredDistance = isPortrait ? 19 : 16;
-          this.controls.minDistance = 6.5;
-          this.controls.maxDistance = 55;
-          break;
-        case 'REENTRY_DESCENT':
-          this.desiredDistance = isPortrait ? 23 : 19;
-          this.controls.minDistance = 7;
-          this.controls.maxDistance = 60;
-          break;
-        case 'CHUTE_DESCENT':
-          this.desiredDistance = isPortrait ? 38 : 30;
-          this.controls.minDistance = 10;
-          this.controls.maxDistance = 85;
-          break;
-        case 'LANDED':
-          this.desiredDistance = isPortrait ? 20 : 16;
-          this.controls.minDistance = 6.5;
-          this.controls.maxDistance = 55;
-          break;
-      }
-    }
-
-    // Clamp polar angle above ground/ocean when near surface, unlock full 360° vertical orbit in flight/space!
+    // Keep zoom distance 100% consistent across all stages & phases — NEVER auto-zoom back in!
+    // Clamp polar angle above ocean/ground while on surface; unlock full 360 vertical orbit in flight/space!
     const nearSurface = phase === 'PAD_IDLE' || phase === 'COUNTDOWN' || phase === 'LANDED';
-    const targetMaxPolar = nearSurface ? Math.PI * 0.485 : Math.PI - 0.14;
+    const targetMaxPolar = nearSurface ? Math.PI * 0.492 : Math.PI - 0.08;
     this.controls.maxPolarAngle += (targetMaxPolar - this.controls.maxPolarAngle) * Math.min(1, dt * 4);
 
-    // Smoothly track the active spacecraft's world center of mass
+    // Smoothly track the active spacecraft's vertical center of mass while preserving exact camera offset & zoom distance
     const prevTargetY = this.currentTarget.y;
     this.desiredTarget.set(0, activeCenterY, 0);
-    this.currentTarget.lerp(this.desiredTarget, Math.min(1, dt * 6.5));
+    this.currentTarget.lerp(this.desiredTarget, Math.min(1, dt * 6.0));
     const deltaTargetY = this.currentTarget.y - prevTargetY;
 
-    // Move camera along with target delta so user's orbit angle never jerks
     this.controls.target.copy(this.currentTarget);
     this.camera.position.y += deltaTargetY;
 
-    // Smooth automatic framing zoom on stage changes (unless user pinched manually in this phase)
-    if (!this.userZoomOverride) {
+    // Gentle scenic orbit drift in space only when user hasn't manually positioned the view
+    if (phase === 'ORBIT' && !this.userAdjustedCamera) {
       const offset = this.camera.position.clone().sub(this.controls.target);
-      const currentDist = offset.length();
-      if (currentDist > 0.001) {
-        const nextDist = THREE.MathUtils.lerp(currentDist, this.desiredDistance, Math.min(1, dt * 2.4));
-        offset.multiplyScalar(nextDist / currentDist);
-        this.camera.position.copy(this.controls.target).add(offset);
-      }
-    }
-
-    // Gentle zero-G orbital drift around capsule when user is not touching
-    if (phase === 'ORBIT' && !this.userZoomOverride) {
-      const offset = this.camera.position.clone().sub(this.controls.target);
-      offset.applyAxisAngle(new THREE.Vector3(0, 1, 0), dt * 0.16);
+      offset.applyAxisAngle(new THREE.Vector3(0, 1, 0), dt * 0.14);
       this.camera.position.copy(this.controls.target).add(offset);
     }
 
     this.controls.update();
 
-    // Additive micro-rumble during pad ignition, liftoff, and peak re-entry (never fights touch drag!)
+    // Subtle additive launch/re-entry rumble scaled gently by camera distance so it feels realistic even when zoomed out
     this.shakeTime += dt * 42;
     if (rumbleIntensity > 0.005) {
-      const amp = rumbleIntensity * 0.36;
+      const dist = this.camera.position.distanceTo(this.controls.target);
+      const distScale = THREE.MathUtils.clamp(dist / 65, 0.4, 2.2);
+      const amp = rumbleIntensity * 0.3 * distScale;
       this.lastShakeOffset.set(
         Math.sin(this.shakeTime * 1.13) * amp,
         Math.cos(this.shakeTime * 1.47) * amp * 0.85,

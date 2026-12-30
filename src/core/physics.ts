@@ -18,6 +18,10 @@ interface InternalDetachedBody {
   inOrbit: boolean;
 }
 
+/**
+ * True 1:1 realtime Rapier3D physics simulation (zero fast-forward scaling!).
+ * Every meter moved by the active Rapier rigidbody maps directly 1:1 to altitudeMeters.
+ */
 export class FlightPhysics {
   private world!: RAPIER.World;
   private activeBody!: RAPIER.RigidBody;
@@ -26,7 +30,6 @@ export class FlightPhysics {
 
   private altitudeMeters = 0;
   private verticalSpeedMps = 0;
-  private visualAltitudeM = 0;
   private accumulator = 0;
   private readonly fixedDt = 1 / 60;
 
@@ -43,8 +46,6 @@ export class FlightPhysics {
     this.world = new RAPIER.World({ x: 0, y: -9.81, z: 0 });
     this.world.integrationParameters.dt = this.fixedDt;
 
-    // Active spacecraft rigidbody — locked on X/Z and rotations (kid-proof guidance autopilot)
-    // while vertical motion is genuinely integrated by Rapier3D forces & drag.
     const desc = RAPIER.RigidBodyDesc.dynamic()
       .setTranslation(0, 0, 0)
       .lockRotations()
@@ -68,7 +69,6 @@ export class FlightPhysics {
 
     this.altitudeMeters = 0;
     this.verticalSpeedMps = 0;
-    this.visualAltitudeM = 0;
     this.accumulator = 0;
   }
 
@@ -80,10 +80,6 @@ export class FlightPhysics {
     return this.verticalSpeedMps;
   }
 
-  public getVisualAltitudeM(): number {
-    return this.visualAltitudeM;
-  }
-
   public spawnDetachedStage(
     id: 'stage1' | 'stage2' | 'noseCap',
     localOffsetY: number,
@@ -91,7 +87,6 @@ export class FlightPhysics {
     radiusM: number,
     inOrbit: boolean
   ): void {
-    // Remove previous if any
     const existing = this.detached.get(id);
     if (existing) {
       this.world.removeRigidBody(existing.body);
@@ -102,28 +97,27 @@ export class FlightPhysics {
     const desc = RAPIER.RigidBodyDesc.dynamic()
       .setTranslation(0, localOffsetY, 0)
       .setLinvel(
-        inOrbit ? 0.6 : id === 'noseCap' ? 3.2 : 1.6,
-        activeVel.y - (inOrbit ? 4.2 : id === 'noseCap' ? -5.5 : 11.5),
-        inOrbit ? -0.4 : id === 'noseCap' ? 2.1 : -1.2
+        inOrbit ? 0.65 : id === 'noseCap' ? 3.2 : 1.8,
+        activeVel.y - (inOrbit ? 3.5 : id === 'noseCap' ? -5.0 : 9.5),
+        inOrbit ? -0.45 : id === 'noseCap' ? 2.0 : -1.3
       )
-      .setLinearDamping(inOrbit ? 0.02 : 0.08)
-      .setAngularDamping(inOrbit ? 0.02 : 0.05)
+      .setLinearDamping(inOrbit ? 0.01 : 0.03)
+      .setAngularDamping(inOrbit ? 0.01 : 0.03)
       .setGravityScale(inOrbit ? 0.0 : 1.0);
 
     const body = this.world.createRigidBody(desc);
     const colDesc = RAPIER.ColliderDesc.cylinder(Math.max(0.3, heightM * 0.5), Math.max(0.3, radiusM))
       .setDensity(1.0)
-      .setSensor(true); // Never collide back with active rocket
+      .setSensor(true);
     const collider = this.world.createCollider(colDesc, body);
 
-    // Realistic pneumatic separation tumble torque
     const mass = body.mass();
     if (id === 'stage1') {
-      body.applyTorqueImpulse({ x: mass * 1.15, y: mass * 0.35, z: -mass * 0.85 }, true);
+      body.applyTorqueImpulse({ x: mass * 0.9, y: mass * 0.25, z: -mass * 0.65 }, true);
     } else if (id === 'stage2') {
-      body.applyTorqueImpulse({ x: mass * 0.22, y: mass * 0.14, z: mass * 0.18 }, true);
+      body.applyTorqueImpulse({ x: mass * 0.18, y: mass * 0.1, z: mass * 0.14 }, true);
     } else {
-      body.applyTorqueImpulse({ x: mass * 2.2, y: mass * 1.1, z: -mass * 1.8 }, true);
+      body.applyTorqueImpulse({ x: mass * 2.0, y: mass * 1.0, z: -mass * 1.6 }, true);
     }
 
     this.detached.set(id, {
@@ -171,7 +165,6 @@ export class FlightPhysics {
       this.activeBody.setLinvel({ x: 0, y: 0, z: 0 }, true);
       this.altitudeMeters = 0;
       this.verticalSpeedMps = 0;
-      this.visualAltitudeM = 0;
       return;
     }
 
@@ -180,7 +173,6 @@ export class FlightPhysics {
       this.activeBody.setLinvel({ x: 0, y: 0, z: 0 }, true);
       this.altitudeMeters = 0;
       this.verticalSpeedMps = 0;
-      this.visualAltitudeM = 0;
       this.stepDetachedCleanup(dt);
       return;
     }
@@ -188,9 +180,9 @@ export class FlightPhysics {
     const currentVy = this.activeBody.linvel().y;
     const alt = this.altitudeMeters;
 
-    // Local gravity & atmospheric density model
+    // Realistic Earth gravity & exponential barometric atmosphere density model
     const gLocal = 9.81 * Math.pow(6_371_000 / (6_371_000 + alt), 2);
-    const rho = 1.225 * Math.exp(-alt / 9_000);
+    const rho = 1.225 * Math.exp(-alt / 8_500);
 
     let netAccelY = 0;
 
@@ -202,57 +194,71 @@ export class FlightPhysics {
         s2.fuelMassKg +
         s3.dryMassKg +
         s3.fuelMassKg;
-      const thrustN = s1.thrustN * snapshot.throttle;
-      const area = Math.PI * s1.radiusM * s1.radiusM;
-      const dragN = 0.5 * rho * 0.35 * area * currentVy * Math.abs(currentVy);
-      netAccelY = (thrustN - totalMass * gLocal - dragN) / totalMass;
 
-      // Ensure crisp liftoff and smooth cinematic top visual speed
-      if (snapshot.throttle > 0 && currentVy < 210) {
-        netAccelY = Math.max(netAccelY, 4.2);
-      }
-      if (currentVy > 225) {
-        netAccelY = Math.min(netAccelY, 4.0);
-      }
+      // Realistic gravity-turn vertical pitch factor:
+      // Pure vertical (1.0) off pad & through tower, gradually pitching downrange for orbital insertion
+      const burnProgress = 1 - snapshot.stage1FuelRatio;
+      const pitchCos = THREE.MathUtils.lerp(1.0, 0.44, Math.pow(burnProgress, 1.35));
+
+      const rawThrustY = s1.thrustN * snapshot.throttle * pitchCos;
+      const area = Math.PI * s1.radiusM * s1.radiusM;
+      const dragN = 0.5 * rho * 0.36 * area * currentVy * Math.abs(currentVy);
+
+      // Realistic G-load throttle cap (~3.2G vertical) so liftoff feels heavy & authentic
+      const rawAccel = (rawThrustY - totalMass * gLocal - dragN) / totalMass;
+      netAccelY = THREE.MathUtils.clamp(rawAccel, 2.4, 11.5);
     } else if (snapshot.phase === 'STAGE2_ASCENT') {
       if (snapshot.stage2CoastRemaining > 0) {
-        // Brief zero-drag-ish coast between Stage 1 sep and Stage 2 ignition
-        netAccelY = -gLocal * 0.35;
+        // Brief realistic staging coast under gravity
+        netAccelY = -gLocal * 0.85;
       } else {
-        const totalMass =
-          s2.dryMassKg +
-          s2.fuelMassKg * snapshot.stage2FuelRatio +
-          s3.dryMassKg +
-          s3.fuelMassKg;
-        const thrustN = s2.thrustN * snapshot.throttle;
-        netAccelY = (thrustN - totalMass * gLocal * 0.65) / totalMass;
-        if (currentVy > 340) {
-          netAccelY = Math.min(netAccelY, 6.0);
-        }
+        // Stage 2 vacuum orbital insertion: steadily tapers vertical climb as velocity
+        // converts into horizontal orbital velocity, settling smoothly into ~122 km LEO!
+        const burnProgress = 1 - snapshot.stage2FuelRatio;
+        const targetVy = THREE.MathUtils.lerp(880, 12, Math.pow(burnProgress, 0.78));
+        const accelToTarget = (targetVy - currentVy) * 0.14;
+        netAccelY = THREE.MathUtils.clamp(accelToTarget, -12.0, 14.0);
       }
     } else if (snapshot.phase === 'ORBIT') {
-      // Gently damp vertical velocity to 0 in Low Earth Orbit
-      netAccelY = -currentVy * 2.4;
+      // Smoothly null out residual vertical velocity in Low Earth Orbit
+      netAccelY = -currentVy * 1.4;
     } else if (snapshot.phase === 'REENTRY_DESCENT') {
-      // Controlled aerodynamic re-entry profile: fast plunge through upper atmosphere,
-      // then natural aerodynamic braking as air thickens below 30 km
-      const targetDescentVy = alt > 28_000 ? -185 : alt > 8_000 ? -110 : -52;
-      netAccelY = (targetDescentVy - currentVy) * 1.65;
+      // Real 1:1 atmospheric re-entry:
+      // Retro-burn starts downward plunge; gravity accelerates in thin air while
+      // real quadratic atmospheric drag decelerates capsule naturally as air thickens!
+      const capsuleMass = s3.dryMassKg;
+      const capsuleArea = Math.PI * s3.radiusM * s3.radiusM; // ~7.07 m^2 heat shield face
+      const cd = 1.42; // blunt Apollo/Dragon heat-shield drag coefficient
+      const dragAccel = (0.5 * rho * cd * capsuleArea * currentVy * Math.abs(currentVy)) / capsuleMass;
+
+      // Initial retro-push for 2.6s to begin crossing the upper mesosphere cleanly
+      const retroPush = snapshot.retroBurstActive ? -52.0 : 0;
+      const upperAtmoGravity = alt > 25_000 ? -gLocal * 1.55 : -gLocal;
+
+      // Drag opposes downward motion (+Y when currentVy < 0)
+      netAccelY = upperAtmoGravity + retroPush - Math.sign(currentVy) * dragAccel;
+
+      // Keep vertical descent speed in realistic capsule envelope (-1,250 m/s upper atmo -> -65 m/s low alt)
+      if (currentVy < -1_250) {
+        netAccelY = Math.max(netAccelY, 0);
+      }
     } else if (snapshot.phase === 'CHUTE_DESCENT') {
-      // Parachute canopy drag smoothly slows capsule to gentle 5.5 m/s splashdown
-      const chuteFactor = Math.min(1, snapshot.chuteDeployProgress * 1.35);
-      const targetVy = THREE.MathUtils.lerp(-38, -6.0, chuteFactor);
-      netAccelY = (targetVy - currentVy) * 3.4;
+      // True 1:1 parachute aerodynamics with realistic two-stage reefing:
+      // Drogue/reefed descent above 550m (~24 m/s), full disreefed triple-canopy float (~6.5 m/s) below 550m!
+      const chuteFactor = Math.min(1, snapshot.chuteDeployProgress);
+      const disreef = THREE.MathUtils.clamp((600 - alt) / 220, 0, 1);
+      const terminalVy = THREE.MathUtils.lerp(-24.0, -6.5, disreef);
+      const targetVy = THREE.MathUtils.lerp(-55.0, terminalVy, chuteFactor);
+      netAccelY = (targetVy - currentVy) * 2.2;
     }
 
-    // Apply net force in Rapier3D (cancelling Rapier's built-in -9.81 gravity so netAccelY is exact)
+    // Apply real net vertical force inside Rapier3D
     this.activeBody.addForce({ x: 0, y: bodyMass * (netAccelY + 9.81), z: 0 }, true);
 
-    // Step Rapier3D physics world!
+    // Step Rapier3D rigidbody simulation
     this.world.step();
 
-    // Floating-origin rebase: read active body's vertical step dy, integrate altitudes,
-    // and shift ALL rigidbodies by -dy so the active spacecraft stays at y = 0 with crisp f32 precision.
+    // Floating-origin rebase: true 1:1 physical meter displacement! (NO fast-forward scaling)
     const dy = this.activeBody.translation().y;
     const newVy = this.activeBody.linvel().y;
 
@@ -265,58 +271,15 @@ export class FlightPhysics {
     }
     this.stepDetachedCleanup(dt);
 
-    // Map physical displacement dy -> simulated aerospace altitudeMeters (0 .. 122 km)
-    // 1:1 true meters near pad (0..110m) and near splashdown (0..140m), expanding smoothly
-    // at high altitude so a 4-year-old experiences full Earth-to-Orbit-to-Ocean in ~45 seconds.
-    let altScale = 1.0;
-    if (snapshot.phase === 'STAGE1_ASCENT') {
-      if (this.altitudeMeters < 110) {
-        altScale = 1.0;
-      } else {
-        // Ramps smoothly so Stage 1 reaches ~32-36 km cleanly at burnout
-        const t = Math.min(1, (this.altitudeMeters - 110) / 1000);
-        altScale = THREE.MathUtils.lerp(1.0, 74.0, t * t * (3 - 2 * t));
-      }
-    } else if (snapshot.phase === 'STAGE2_ASCENT') {
-      altScale = 27.5;
-    } else if (snapshot.phase === 'ORBIT') {
-      altScale = 2.0;
-    } else if (snapshot.phase === 'REENTRY_DESCENT') {
-      if (this.altitudeMeters > 12_000) {
-        altScale = 64.0;
-      } else if (this.altitudeMeters > 1_200) {
-        const t = (this.altitudeMeters - 1_200) / 10_800;
-        altScale = THREE.MathUtils.lerp(12.0, 64.0, t);
-      } else {
-        const t = Math.max(0, (this.altitudeMeters - 160) / 1_040);
-        altScale = THREE.MathUtils.lerp(1.5, 12.0, t);
-      }
-    } else if (snapshot.phase === 'CHUTE_DESCENT') {
-      // Ensure joyful 6–9 second float regardless of whether chute was pulled at 18km or 500m
-      if (this.altitudeMeters > 260) {
-        altScale = Math.max(2.0, this.altitudeMeters / 55);
-      } else if (this.altitudeMeters > 55) {
-        altScale = 4.2;
-      } else {
-        altScale = 1.0;
-      }
-    }
-
-    this.altitudeMeters = Math.max(0, Math.min(122_000, this.altitudeMeters + dy * altScale));
-    this.visualAltitudeM = Math.max(0, this.visualAltitudeM + dy);
+    // Direct 1:1 meter integration
+    this.altitudeMeters = Math.max(0, Math.min(160_000, this.altitudeMeters + dy));
     this.verticalSpeedMps = newVy;
-
-    // Gentle orbital target settle around 118 km
-    if (snapshot.phase === 'ORBIT') {
-      this.altitudeMeters += (118_000 - this.altitudeMeters) * Math.min(1, dt * 0.45);
-    }
   }
 
   private stepDetachedCleanup(dt: number): void {
     for (const [key, item] of this.detached.entries()) {
       const pos = item.body.translation();
-      // Remove far-away detached debris after it leaves visible range
-      if (item.ageSeconds > 16 || Math.abs(pos.y) > 900) {
+      if (item.ageSeconds > 28 || Math.abs(pos.y) > 2_500) {
         this.world.removeRigidBody(item.body);
         this.detached.delete(key);
       } else if (item.ageSeconds === 0) {

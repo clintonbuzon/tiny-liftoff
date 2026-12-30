@@ -36,7 +36,7 @@ export interface FlightSnapshot {
   countdownDisplay: number | null; // 3, 2, 1, or 0 ("LIFTOFF")
   stage1FuelRatio: number; // 1 -> 0
   stage2FuelRatio: number; // 1 -> 0
-  stage2CoastRemaining: number; // brief 0.65s coast after Stage 1 sep before Stage 2 ignites
+  stage2CoastRemaining: number; // brief safe clearance coast after Stage 1 sep
   throttle: number; // 0..1 active main engine throttle
   retroBurstActive: boolean;
   reentryHeat: number; // 0..1 glowing plasma intensity
@@ -50,11 +50,13 @@ export interface FlightSnapshot {
   verticalSpeedMps: number;
 }
 
+// Show STAGE button in final 12% of realtime burn (~17s on Stage 1, ~12s on Stage 2)
+// and auto-stage cleanly immediately after burnout so fire stays consistently lit during ascent.
 const STAGE_PROMPT_FUEL_THRESHOLD = 0.12;
-const AUTO_STAGE_DELAY_SEC = 2.5;
-const STAGE2_COAST_SEC = 0.65;
-const PARACHUTE_PROMPT_ALTITUDE_M = 18_500;
-const AUTO_PARACHUTE_ALTITUDE_M = 500;
+const AUTO_STAGE_DELAY_SEC = 0.35;
+const STAGE2_COAST_SEC = 1.1;
+const PARACHUTE_PROMPT_ALTITUDE_M = 6_000;
+const AUTO_PARACHUTE_ALTITUDE_M = 850;
 
 export class FlightStateMachine {
   private spec: RocketSpec;
@@ -226,7 +228,7 @@ export class FlightStateMachine {
           this.pendingEvents.push({ type: 'COUNTDOWN_TICK', countdownNumber: currentInt });
         }
 
-        // Swing umbilical arm back starting at T-2
+        // Swing umbilical arms back starting at T-2
         if (this.countdownRemaining <= 2.05) {
           if (!this.umbilicalTriggered) {
             this.umbilicalTriggered = true;
@@ -235,8 +237,8 @@ export class FlightStateMachine {
           this.umbilicalOpenProgress = Math.min(1, this.umbilicalOpenProgress + dt * 0.95);
         }
 
-        // Ignite Stage 1 main engines at T-1
-        if (this.countdownRemaining <= 1.05 && !this.ignitionTriggered) {
+        // Ignite Stage 1 main engines at T-1.2 for realistic spool-up thrust build
+        if (this.countdownRemaining <= 1.2 && !this.ignitionTriggered) {
           this.ignitionTriggered = true;
           this.pendingEvents.push({ type: 'ENGINE_IGNITION' });
         }
@@ -285,26 +287,25 @@ export class FlightStateMachine {
       }
 
       case 'ORBIT': {
-        // Peaceful zero-G viewing until child taps LAND
         this.reentryHeat = 0;
         break;
       }
 
       case 'REENTRY_DESCENT': {
-        // Peak plasma glow between 90 km and 18 km while descending fast
-        const speedNorm = Math.min(1, Math.abs(verticalSpeedMps) / 140);
+        // Real aerodynamic thermal plasma heating peaking in mesosphere/stratosphere (78 km -> 18 km)
+        const speedNorm = Math.min(1, Math.abs(verticalSpeedMps) / 750);
         let altBand = 0;
-        if (altitudeMeters > 15_000 && altitudeMeters < 105_000) {
-          const center = 56_000;
-          const halfWidth = 42_000;
+        if (altitudeMeters > 16_000 && altitudeMeters < 86_000) {
+          const center = 48_000;
+          const halfWidth = 36_000;
           const dist = Math.abs(altitudeMeters - center) / halfWidth;
           altBand = Math.max(0, 1 - dist * dist);
         }
-        const targetHeat = Math.min(1, altBand * (0.45 + 0.55 * speedNorm));
-        this.reentryHeat += (targetHeat - this.reentryHeat) * Math.min(1, dt * 4.0);
+        const targetHeat = Math.min(1, altBand * (0.25 + 0.75 * speedNorm));
+        this.reentryHeat += (targetHeat - this.reentryHeat) * Math.min(1, dt * 3.0);
 
-        // Kid-safe automatic parachute floor so a 4-year-old can NEVER crash
-        if (altitudeMeters <= AUTO_PARACHUTE_ALTITUDE_M && this.phaseElapsed > 2.0) {
+        // Kid-safe automatic parachute deploy floor so capsule never crashes
+        if (altitudeMeters <= AUTO_PARACHUTE_ALTITUDE_M && this.phaseElapsed > 3.0) {
           this.deployParachutes();
         }
         break;
@@ -312,7 +313,7 @@ export class FlightStateMachine {
 
       case 'CHUTE_DESCENT': {
         this.reentryHeat = Math.max(0, this.reentryHeat - dt * 4.0);
-        this.chuteDeployProgress = Math.min(1, this.chuteDeployProgress + dt * 1.15);
+        this.chuteDeployProgress = Math.min(1, this.chuteDeployProgress + dt * 0.9);
 
         if (altitudeMeters <= 0.15 && this.phaseElapsed > 1.2) {
           this.phase = 'LANDED';
@@ -323,7 +324,7 @@ export class FlightStateMachine {
       }
 
       case 'LANDED': {
-        this.chuteDeployProgress = Math.max(0, this.chuteDeployProgress - dt * 0.55);
+        this.chuteDeployProgress = Math.max(0, this.chuteDeployProgress - dt * 0.45);
         break;
       }
     }
@@ -332,13 +333,14 @@ export class FlightStateMachine {
   }
 
   public getSnapshot(): FlightSnapshot {
+    // Keep engine fire consistently lit throughout ignition, Stage 1 burn, and Stage 2 burn
     let throttle = 0;
     if (this.phase === 'COUNTDOWN' && this.ignitionTriggered) {
-      throttle = Math.min(1, (1.05 - this.countdownRemaining) / 0.85);
+      throttle = Math.min(1, 0.25 + ((1.2 - this.countdownRemaining) / 1.0) * 0.75);
     } else if (this.phase === 'STAGE1_ASCENT') {
-      throttle = this.stage1FuelRatio > 0 ? 1 : 0;
+      throttle = 1;
     } else if (this.phase === 'STAGE2_ASCENT') {
-      throttle = this.stage2CoastRemaining <= 0 && this.stage2FuelRatio > 0 ? 1 : 0;
+      throttle = this.stage2CoastRemaining <= 0 ? 1 : 0;
     }
 
     let primaryAction: PrimaryAction = null;
@@ -381,11 +383,11 @@ export class FlightStateMachine {
     let countdownDisplay: number | null = null;
     if (this.phase === 'COUNTDOWN') {
       countdownDisplay = Math.max(1, Math.ceil(this.countdownRemaining));
-    } else if (this.phase === 'STAGE1_ASCENT' && this.phaseElapsed < 0.85) {
+    } else if (this.phase === 'STAGE1_ASCENT' && this.phaseElapsed < 1.2) {
       countdownDisplay = 0; // "LIFTOFF!" flash
     }
 
-    const retroBurstActive = this.phase === 'REENTRY_DESCENT' && this.phaseElapsed < 1.6;
+    const retroBurstActive = this.phase === 'REENTRY_DESCENT' && this.phaseElapsed < 2.6;
 
     return {
       phase: this.phase,
