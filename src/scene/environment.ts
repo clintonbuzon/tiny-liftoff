@@ -1,6 +1,11 @@
 import * as THREE from 'three';
 import type { FlightPhase } from '../core/stateMachine';
-import { createGlobalCloudsTexture, createSatelliteEarthTexture, isLandAt } from './earthMap';
+import {
+  createEarthNormalTexture,
+  createGlobalCloudsTexture,
+  createSatelliteEarthTexture,
+  isLandAt,
+} from './earthMap';
 
 // Visual planetary scale in Pass 1 (1 planet unit = 1 km) for smooth round curvature
 // and crisp visibility of Philippines, Taiwan, Japan, and Korea from ascent through orbit.
@@ -22,7 +27,7 @@ const MANILA_LON_DEG = 120.9842;
 const ORBIT_INCLINATION_RAD = THREE.MathUtils.degToRad(24);
 
 // High, balanced, glare-free Western Pacific daylight sun direction
-const SUN_DIRECTION = new THREE.Vector3(90, 95, 45).normalize();
+const SUN_DIRECTION = new THREE.Vector3(70, 145, 50).normalize();
 
 function seeded(i: number): number {
   const x = Math.sin(i * 91.3 + 17.7) * 43758.5453;
@@ -551,12 +556,15 @@ export class SpaceEnvironment {
     // PASS 1: PLANETARY SCENE (1 unit = 1 km, R = 1,150 km Smooth Curved Earth)
     // =========================================================================
 
-    // 1A. Balanced, crisp, glare-free high daylight over Western Pacific / East Asia
-    this.planetSunLight = new THREE.DirectionalLight(0xfff6ea, 1.85);
-    this.planetSunLight.position.set(90, 95, 45);
+    // 1A. Crisp, balanced, glare-free orbital daylight over Western Pacific / East Asia
+    this.planetSunLight = new THREE.DirectionalLight(0xfffaf2, 2.75);
+    this.planetSunLight.position.set(70, 145, 50);
     this.planetScene.add(this.planetSunLight);
 
-    const planetAmbient = new THREE.AmbientLight(0x88a2c0, 0.48);
+    const planetHemi = new THREE.HemisphereLight(0xb8d4f2, 0x1a2840, 0.72);
+    this.planetScene.add(planetHemi);
+
+    const planetAmbient = new THREE.AmbientLight(0x9ab4d2, 0.36);
     this.planetScene.add(planetAmbient);
 
     // 1B. Clean, glare-free sky-to-space atmosphere dome (radius 85,000 km in planetScene)
@@ -653,11 +661,13 @@ export class SpaceEnvironment {
     this.starPoints = new THREE.Points(starGeo, this.starMat);
     this.planetScene.add(this.starPoints);
 
-    // 1D. High-tessellation matte-satin Satellite Earth (R = 1,150 km, zero polygonal horizon corners)
+    // 1D. Real 4K NASA Blue Marble Satellite Earth + 2K Topography Normal Relief (glare-free matte)
     const earthGeo = new THREE.SphereGeometry(R_PLANET_KM, 192, 128);
     const earthMat = new THREE.MeshStandardMaterial({
       map: createSatelliteEarthTexture(),
-      roughness: 0.96,
+      normalMap: createEarthNormalTexture(),
+      normalScale: new THREE.Vector2(0.75, 0.75),
+      roughness: 0.92,
       metalness: 0.0,
       fog: false,
     });
