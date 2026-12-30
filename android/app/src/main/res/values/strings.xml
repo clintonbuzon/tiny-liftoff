@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">Tiny Liftoff</string>
+    <string name="title_activity_main">Tiny Liftoff</string>
+    <string name="package_name">com.clintonbuzon.tinyliftoff</string>
+    <string name="custom_url_scheme">com.clintonbuzon.tinyliftoff</string>
+</resources>
