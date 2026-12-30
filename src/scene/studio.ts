@@ -4,6 +4,7 @@ export class Studio {
   public readonly renderer: THREE.WebGLRenderer;
   public readonly scene: THREE.Scene;
   public readonly camera: THREE.PerspectiveCamera;
+  public readonly planetCamera: THREE.PerspectiveCamera;
   public readonly sunLight: THREE.DirectionalLight;
   public readonly hemiLight: THREE.HemisphereLight;
   public readonly rimLight: THREE.DirectionalLight;
@@ -17,8 +18,6 @@ export class Studio {
   constructor(canvas: HTMLCanvasElement) {
     this.canvas = canvas;
 
-    // Logarithmic depth buffer ensures razor-sharp depth precision from 0.4m rocket bolts
-    // all the way out to the 42km-radius curved Earth globe & 260km sky dome!
     this.renderer = new THREE.WebGLRenderer({
       canvas,
       antialias: true,
@@ -26,6 +25,7 @@ export class Studio {
       powerPreference: 'high-performance',
       alpha: false,
     });
+    this.renderer.autoClear = false;
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
     this.renderer.setSize(window.innerWidth, window.innerHeight, false);
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
@@ -34,31 +34,30 @@ export class Studio {
     this.renderer.shadowMap.enabled = true;
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
 
+    // Local 1:1 meter scene has transparent background so Pass 1 (true-scale 6,371 km Earth + sky + stars)
+    // shows seamlessly behind the rocket, Manila Bay pad, and archipelago!
     this.scene = new THREE.Scene();
-    this.scene.background = new THREE.Color(0x4a5e73);
+    this.scene.background = null;
 
-    // Gentle warm coastal horizon haze — light enough that surrounding islands & curved globe stay clearly visible
-    this.fog = new THREE.FogExp2(0xcbb398, 0.00012);
+    // Subtle warm golden-hour coastal haze in local space (fades smoothly with altitude)
+    this.fog = new THREE.FogExp2(0xcbb398, 0.00009);
     this.scene.fog = this.fog;
 
-    this.camera = new THREE.PerspectiveCamera(
-      48,
-      Math.max(1, window.innerWidth) / Math.max(1, window.innerHeight),
-      0.4,
-      500_000
-    );
+    const aspect = Math.max(1, window.innerWidth) / Math.max(1, window.innerHeight);
+    this.camera = new THREE.PerspectiveCamera(48, aspect, 0.4, 80_000);
+    // Scaled-space planetary camera (1 unit = 1 km -> renders 6,371 km Earth & 85,000 km sky with zero jitter!)
+    this.planetCamera = new THREE.PerspectiveCamera(48, aspect, 0.05, 160_000);
 
     this.setupGoldenHourEnvironmentMap();
 
-    // Low late-afternoon raking golden sunlight casting long crisp shadows across launchpad & islands
     this.sunLight = new THREE.DirectionalLight(0xffdfb5, 3.35);
     this.sunLight.position.set(110, 42, 48);
     this.sunLight.castShadow = true;
     this.sunLight.shadow.mapSize.width = 2048;
     this.sunLight.shadow.mapSize.height = 2048;
     this.sunLight.shadow.camera.near = 15;
-    this.sunLight.shadow.camera.far = 320;
-    const d = 64;
+    this.sunLight.shadow.camera.far = 360;
+    const d = 68;
     this.sunLight.shadow.camera.left = -d;
     this.sunLight.shadow.camera.right = d;
     this.sunLight.shadow.camera.top = d;
@@ -74,7 +73,7 @@ export class Studio {
     this.rimLight.position.set(-72, 22, -55);
     this.scene.add(this.rimLight);
 
-    this.enginePointLight = new THREE.PointLight(0xff8e36, 0, 75, 1.4);
+    this.enginePointLight = new THREE.PointLight(0xff8e36, 0, 85, 1.4);
     this.enginePointLight.position.set(0, -2, 0);
     this.scene.add(this.enginePointLight);
 
@@ -141,44 +140,69 @@ export class Studio {
     const height = Math.max(1, window.innerHeight);
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
     this.renderer.setSize(width, height, false);
-    this.camera.aspect = width / height;
     const aspect = width / height;
-    this.camera.fov = aspect < 0.75 ? 52 : aspect < 1.1 ? 47 : 44;
+    const fov = aspect < 0.75 ? 52 : aspect < 1.1 ? 47 : 44;
+
+    this.camera.aspect = aspect;
+    this.camera.fov = fov;
     this.camera.updateProjectionMatrix();
+
+    this.planetCamera.aspect = aspect;
+    this.planetCamera.fov = fov;
+    this.planetCamera.updateProjectionMatrix();
   };
 
-  public updateAtmosphereLighting(altitudeMeters: number, engineGlow: number, reentryHeat: number): void {
+  public updateAtmosphereLighting(
+    altitudeMeters: number,
+    engineGlow: number,
+    reentryHeat: number,
+    rocketWorldQuat?: THREE.Quaternion
+  ): void {
     const spaceFactor = THREE.MathUtils.clamp((altitudeMeters - 18_000) / 62_000, 0, 1);
     const fogFade = THREE.MathUtils.clamp(1 - altitudeMeters / 16_000, 0, 1);
 
-    this.fog.density = 0.00011 * fogFade * fogFade;
+    this.fog.density = 0.00009 * fogFade * fogFade;
 
     this.sunLight.color.setHex(0xffdfb5).lerp(new THREE.Color(0xfffaf2), spaceFactor);
     this.sunLight.intensity = THREE.MathUtils.lerp(3.35, 3.85, spaceFactor);
+    this.scene.environmentIntensity = THREE.MathUtils.lerp(0.88, 0.48, spaceFactor);
 
-    this.scene.environmentIntensity = THREE.MathUtils.lerp(0.88, 0.45, spaceFactor);
-
-    this.hemiLight.intensity = THREE.MathUtils.lerp(0.84, 0.34, spaceFactor);
+    this.hemiLight.intensity = THREE.MathUtils.lerp(0.84, 0.36, spaceFactor);
     this.hemiLight.color.setHex(spaceFactor > 0.5 ? 0x16243d : 0x8ba2ba);
     this.hemiLight.groundColor.setHex(spaceFactor > 0.5 ? 0x2a66ad : 0x52463a);
 
-    this.rimLight.intensity = THREE.MathUtils.lerp(0.65, 1.15, spaceFactor);
+    this.rimLight.intensity = THREE.MathUtils.lerp(0.65, 1.18, spaceFactor);
     this.rimLight.color.setHex(spaceFactor > 0.5 ? 0x6eaef0 : 0x7ca2c9);
+
+    const lightOffset = new THREE.Vector3(0, reentryHeat > 0.05 ? -1.6 : -4.0, 0);
+    if (rocketWorldQuat) {
+      lightOffset.applyQuaternion(rocketWorldQuat);
+    }
 
     if (reentryHeat > 0.05) {
       this.enginePointLight.color.setHex(0xff7420);
       this.enginePointLight.intensity = reentryHeat * 34;
-      this.enginePointLight.position.set(0, -1.6, 0);
+      this.enginePointLight.position.copy(lightOffset);
     } else if (engineGlow > 0.01) {
       this.enginePointLight.color.setHex(0xffa44a);
       this.enginePointLight.intensity = engineGlow * 48;
-      this.enginePointLight.position.set(0, -4.0, 0);
+      this.enginePointLight.position.copy(lightOffset);
     } else {
       this.enginePointLight.intensity = 0;
     }
   }
 
-  public render(): void {
+  /**
+   * Dual-pass render:
+   * Pass 1: True-scale 6,371 km Earth, atmosphere, and starfield (1 unit = 1 km).
+   * Pass 2: Local 1:1 meter rocket, Manila Bay spaceport, clouds, and VFX cleanly on top!
+   */
+  public render(planetScene?: THREE.Scene): void {
+    this.renderer.clear(true, true, true);
+    if (planetScene) {
+      this.renderer.render(planetScene, this.planetCamera);
+      this.renderer.clearDepth();
+    }
     this.renderer.render(this.scene, this.camera);
   }
 

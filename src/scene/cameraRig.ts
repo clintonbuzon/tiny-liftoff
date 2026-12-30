@@ -10,6 +10,8 @@ export class CameraRig {
   private userAdjustedCamera = false;
   private shakeTime = 0;
   private lastShakeOffset = new THREE.Vector3();
+  private readonly upAxis = new THREE.Vector3(0, 1, 0);
+  private readonly tmpOffset = new THREE.Vector3();
 
   constructor(camera: THREE.PerspectiveCamera, domElement: HTMLElement) {
     this.camera = camera;
@@ -21,9 +23,9 @@ export class CameraRig {
     this.controls.zoomSpeed = 1.15;
 
     // Generous zoom range across EVERY phase so the player can inspect close-up bolts
-    // OR unzoom way out to admire the entire archipelago, landscape, and curved Earth globe!
+    // OR unzoom far enough to admire the whole Manila coastline, archipelago, and curved Earth!
     this.controls.minDistance = 8;
-    this.controls.maxDistance = 1_400;
+    this.controls.maxDistance = 2_600;
     this.controls.minPolarAngle = 0.08;
     this.controls.maxPolarAngle = Math.PI * 0.492;
 
@@ -42,8 +44,8 @@ export class CameraRig {
 
   private getDefaultScenicDistance(): number {
     const isPortrait = window.innerWidth < window.innerHeight;
-    // Much wider scenic default distance so rocket, tower, surrounding islands, and curved horizon shine immediately
-    return isPortrait ? 108 : 88;
+    // Double the starting scenic distance so rocket, tower, Manila coastline, and curved horizon shine immediately
+    return isPortrait ? 225 : 185;
   }
 
   private initDefaultFraming(): void {
@@ -66,9 +68,9 @@ export class CameraRig {
 
   public resetForPad(): void {
     // Preserve the user's chosen zoom distance if they adjusted it; only recenter smoothly on the full rocket!
-    const currentOffset = this.camera.position.clone().sub(this.controls.target);
+    this.tmpOffset.copy(this.camera.position).sub(this.controls.target);
     const preservedDist = this.userAdjustedCamera
-      ? THREE.MathUtils.clamp(currentOffset.length(), this.controls.minDistance, this.controls.maxDistance)
+      ? THREE.MathUtils.clamp(this.tmpOffset.length(), this.controls.minDistance, this.controls.maxDistance)
       : this.getDefaultScenicDistance();
 
     this.desiredTarget.set(0, 15.2, 0);
@@ -112,11 +114,11 @@ export class CameraRig {
     this.controls.target.copy(this.currentTarget);
     this.camera.position.y += deltaTargetY;
 
-    // Gentle scenic orbit drift in space only when user hasn't manually positioned the view
+    // Gentle scenic orbit drift in space only when user hasn't manually positioned the view (preserves exact distance!)
     if (phase === 'ORBIT' && !this.userAdjustedCamera) {
-      const offset = this.camera.position.clone().sub(this.controls.target);
-      offset.applyAxisAngle(new THREE.Vector3(0, 1, 0), dt * 0.14);
-      this.camera.position.copy(this.controls.target).add(offset);
+      this.tmpOffset.copy(this.camera.position).sub(this.controls.target);
+      this.tmpOffset.applyAxisAngle(this.upAxis, dt * 0.14);
+      this.camera.position.copy(this.controls.target).add(this.tmpOffset);
     }
 
     this.controls.update();
@@ -125,7 +127,7 @@ export class CameraRig {
     this.shakeTime += dt * 42;
     if (rumbleIntensity > 0.005) {
       const dist = this.camera.position.distanceTo(this.controls.target);
-      const distScale = THREE.MathUtils.clamp(dist / 65, 0.4, 2.2);
+      const distScale = THREE.MathUtils.clamp(dist / 120, 0.35, 2.2);
       const amp = rumbleIntensity * 0.3 * distScale;
       this.lastShakeOffset.set(
         Math.sin(this.shakeTime * 1.13) * amp,

@@ -48,15 +48,23 @@ export interface FlightSnapshot {
   primaryActionDisabled: boolean;
   altitudeMeters: number;
   verticalSpeedMps: number;
+  pitchRad: number; // 0 = straight vertical up, Math.PI/2 = horizontal/sideways (+X east)
+  downrangeMeters: number; // horizontal orbital arc distance traveled along Earth's surface
+  horizontalSpeedMps: number; // horizontal velocity (reaches orbital speed in LEO!)
 }
 
-// Show STAGE button in final 12% of realtime burn (~17s on Stage 1, ~12s on Stage 2)
-// and auto-stage cleanly immediately after burnout so fire stays consistently lit during ascent.
-const STAGE_PROMPT_FUEL_THRESHOLD = 0.12;
-const AUTO_STAGE_DELAY_SEC = 0.35;
-const STAGE2_COAST_SEC = 1.1;
-const PARACHUTE_PROMPT_ALTITUDE_M = 6_000;
-const AUTO_PARACHUTE_ALTITUDE_M = 850;
+// Show STAGE button in final 14% fuel (~6.5s on Stage 1, ~4.9s on Stage 2)
+// and auto-stage cleanly 0.3s after burnout so fire stays consistently lit during ascent.
+const STAGE_PROMPT_FUEL_THRESHOLD = 0.14;
+const AUTO_STAGE_DELAY_SEC = 0.3;
+const STAGE2_COAST_SEC = 0.9;
+const PARACHUTE_PROMPT_ALTITUDE_M = 9_000;
+const AUTO_PARACHUTE_ALTITUDE_M = 1_100;
+
+function smoothstep(edge0: number, edge1: number, x: number): number {
+  const t = Math.max(0, Math.min(1, (x - edge0) / (edge1 - edge0)));
+  return t * t * (3 - 2 * t);
+}
 
 export class FlightStateMachine {
   private spec: RocketSpec;
@@ -83,6 +91,9 @@ export class FlightStateMachine {
 
   private altitudeMeters = 0;
   private verticalSpeedMps = 0;
+  private horizontalSpeedMps = 0;
+  private downrangeMeters = 0;
+  private pitchRad = 0;
 
   private pendingEvents: FlightEvent[] = [];
 
@@ -160,6 +171,9 @@ export class FlightStateMachine {
     this.stage2Attached = true;
     this.altitudeMeters = 0;
     this.verticalSpeedMps = 0;
+    this.horizontalSpeedMps = 0;
+    this.downrangeMeters = 0;
+    this.pitchRad = 0;
     this.pendingEvents.push({ type: 'RESET' });
   }
 
@@ -209,9 +223,19 @@ export class FlightStateMachine {
     this.pendingEvents.push({ type: 'CHUTES_DEPLOYED' });
   }
 
-  public update(dt: number, altitudeMeters: number, verticalSpeedMps: number): FlightSnapshot {
+  public update(
+    dt: number,
+    altitudeMeters: number,
+    verticalSpeedMps: number,
+    horizontalSpeedMps = 0,
+    downrangeMeters = 0,
+    pitchRad = 0
+  ): FlightSnapshot {
     this.altitudeMeters = altitudeMeters;
     this.verticalSpeedMps = verticalSpeedMps;
+    this.horizontalSpeedMps = horizontalSpeedMps;
+    this.downrangeMeters = downrangeMeters;
+    this.pitchRad = pitchRad;
     this.phaseElapsed += dt;
 
     switch (this.phase) {
@@ -287,35 +311,33 @@ export class FlightStateMachine {
       }
 
       case 'ORBIT': {
+        // Indefinite Low Earth Orbit until the player taps LAND
         this.reentryHeat = 0;
         break;
       }
 
       case 'REENTRY_DESCENT': {
-        // Real aerodynamic thermal plasma heating peaking in mesosphere/stratosphere (78 km -> 18 km)
-        const speedNorm = Math.min(1, Math.abs(verticalSpeedMps) / 750);
-        let altBand = 0;
-        if (altitudeMeters > 16_000 && altitudeMeters < 86_000) {
-          const center = 48_000;
-          const halfWidth = 36_000;
-          const dist = Math.abs(altitudeMeters - center) / halfWidth;
-          altBand = Math.max(0, 1 - dist * dist);
-        }
-        const targetHeat = Math.min(1, altBand * (0.25 + 0.75 * speedNorm));
-        this.reentryHeat += (targetHeat - this.reentryHeat) * Math.min(1, dt * 3.0);
+        // High-speed orbital re-entry plasma heating peaking cleanly between 110 km and 28 km
+        const totalSpeed = Math.hypot(verticalSpeedMps, horizontalSpeedMps);
+        const speedNorm = Math.min(1, Math.pow(totalSpeed / 3_200, 0.85));
+        const upperRamp = 1 - smoothstep(106_000, 140_000, altitudeMeters);
+        const lowerFade = smoothstep(16_000, 32_000, altitudeMeters);
+        const altBand = upperRamp * lowerFade;
+        const targetHeat = Math.min(1, altBand * (0.2 + 0.8 * speedNorm));
+        this.reentryHeat += (targetHeat - this.reentryHeat) * Math.min(1, dt * 3.8);
 
         // Kid-safe automatic parachute deploy floor so capsule never crashes
-        if (altitudeMeters <= AUTO_PARACHUTE_ALTITUDE_M && this.phaseElapsed > 3.0) {
+        if (altitudeMeters <= AUTO_PARACHUTE_ALTITUDE_M && this.phaseElapsed > 2.5) {
           this.deployParachutes();
         }
         break;
       }
 
       case 'CHUTE_DESCENT': {
-        this.reentryHeat = Math.max(0, this.reentryHeat - dt * 4.0);
-        this.chuteDeployProgress = Math.min(1, this.chuteDeployProgress + dt * 0.9);
+        this.reentryHeat = Math.max(0, this.reentryHeat - dt * 4.5);
+        this.chuteDeployProgress = Math.min(1, this.chuteDeployProgress + dt * 1.15);
 
-        if (altitudeMeters <= 0.15 && this.phaseElapsed > 1.2) {
+        if (altitudeMeters <= 0.15 && this.phaseElapsed > 0.8) {
           this.phase = 'LANDED';
           this.phaseElapsed = 0;
           this.pendingEvents.push({ type: 'SPLASHDOWN' });
@@ -324,7 +346,7 @@ export class FlightStateMachine {
       }
 
       case 'LANDED': {
-        this.chuteDeployProgress = Math.max(0, this.chuteDeployProgress - dt * 0.45);
+        this.chuteDeployProgress = Math.max(0, this.chuteDeployProgress - dt * 0.5);
         break;
       }
     }
@@ -387,7 +409,7 @@ export class FlightStateMachine {
       countdownDisplay = 0; // "LIFTOFF!" flash
     }
 
-    const retroBurstActive = this.phase === 'REENTRY_DESCENT' && this.phaseElapsed < 2.6;
+    const retroBurstActive = this.phase === 'REENTRY_DESCENT' && this.phaseElapsed < 2.2;
 
     return {
       phase: this.phase,
@@ -408,6 +430,9 @@ export class FlightStateMachine {
       primaryActionDisabled,
       altitudeMeters: this.altitudeMeters,
       verticalSpeedMps: this.verticalSpeedMps,
+      pitchRad: this.pitchRad,
+      downrangeMeters: this.downrangeMeters,
+      horizontalSpeedMps: this.horizontalSpeedMps,
     };
   }
 }

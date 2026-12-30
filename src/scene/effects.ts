@@ -71,7 +71,7 @@ function createEngineGlowSpriteTexture(): THREE.CanvasTexture {
   const grad = ctx.createRadialGradient(128, 128, 4, 128, 128, 124);
   grad.addColorStop(0, 'rgba(255, 252, 235, 1.0)');
   grad.addColorStop(0.22, 'rgba(255, 214, 130, 0.85)');
-  grad.addColorStop(0.55, 'rgba(255, 124, 34, 0.35)');
+  grad.addColorStop(0.55, 'rgba(255, 124, 34, 0.38)');
   grad.addColorStop(1, 'rgba(255, 90, 10, 0.0)');
   ctx.fillStyle = grad;
   ctx.fillRect(0, 0, size, size);
@@ -82,15 +82,17 @@ function createEngineGlowSpriteTexture(): THREE.CanvasTexture {
 }
 
 /**
- * Pooled GPU-friendly VFX system:
- * - Always-consistent volumetric multi-layer rocket fire (visible from every 360° angle & far zoom!)
- * - Soft wispy golden-backlit cryo vapor, deluge steam, and splashdown mist
- * - Glowing incandescent re-entry heat shield plasma + trailing embers
+ * Pooled GPU-friendly VFX system supporting tilted parabolic rocket trajectories:
+ * - plumeGroup & reentryGroup can be mounted directly on activeRocketGroup so fire & plasma tilt seamlessly!
+ * - Exhaust smoke & sparks stream out along the tilted rocket thrust axis (-Y rotated by rocketQuat).
  */
 export class FlightEffects {
   public readonly root = new THREE.Group();
 
+  // Mounted onto activeRocketGroup by main.ts so fire & re-entry plasma follow parabolic pitch!
   public readonly plumeGroup = new THREE.Group();
+  public readonly reentryGroup = new THREE.Group();
+
   private plumeOuterMesh: THREE.Mesh;
   private plumeMidMesh: THREE.Mesh;
   private plumeCoreMesh: THREE.Mesh;
@@ -100,7 +102,6 @@ export class FlightEffects {
   private nozzleFlareSprite: THREE.Sprite;
   private nozzleFlareMat: THREE.SpriteMaterial;
 
-  public readonly reentryGroup = new THREE.Group();
   private reentryMat: THREE.ShaderMaterial;
 
   private splashRingGroup = new THREE.Group();
@@ -127,6 +128,9 @@ export class FlightEffects {
   private readonly tmpPos = new THREE.Vector3();
   private readonly tmpVel = new THREE.Vector3();
   private readonly tmpColor = new THREE.Color();
+  private readonly tmpAxis = new THREE.Vector3();
+  private readonly tmpQuat = new THREE.Quaternion();
+  private readonly upVec = new THREE.Vector3(0, 1, 0);
 
   private readonly colorCryoGolden = new THREE.Color(0xf2e9dc);
   private readonly colorDelugeSteam = new THREE.Color(0xf2e8da);
@@ -142,9 +146,8 @@ export class FlightEffects {
 
   constructor() {
     // =========================================================================
-    // 1. ALWAYS-CONSISTENT MULTI-LAYER SUPERSONIC-TO-VACUUM ROCKET FIRE
+    // 1. MULTI-LAYER SUPERSONIC-TO-VACUUM ROCKET FIRE (follows tilted rocket!)
     // =========================================================================
-    // Outer soft radiant flame envelope (expands in vacuum, NEVER vanishes at steep viewing angles!)
     this.plumeOuterMat = new THREE.ShaderMaterial({
       transparent: true,
       depthWrite: false,
@@ -190,8 +193,7 @@ export class FlightEffects {
         uniform vec3 uColorOuter;
         void main() {
           float distDown = 1.0 - vUv.y;
-          // Floor view-angle term at 0.45 so fire NEVER disappears when orbiting top-down or bottom-up!
-          float viewFactor = mix(0.45, 1.0, pow(abs(dot(normalize(vNormal), normalize(vViewDir))), 0.65));
+          float viewFactor = mix(0.48, 1.0, pow(abs(dot(normalize(vNormal), normalize(vViewDir))), 0.65));
           float lengthFade = smoothstep(1.0, 0.06, distDown) * smoothstep(0.0, 0.03, distDown);
           float diamonds = 0.86 + 0.14 * sin(distDown * 26.0 - uTime * 36.0);
           vec3 col = mix(uColorInner, uColorOuter, smoothstep(0.04, 0.62, distDown));
@@ -206,7 +208,6 @@ export class FlightEffects {
     this.plumeOuterMesh = new THREE.Mesh(outerGeo, this.plumeOuterMat);
     this.plumeGroup.add(this.plumeOuterMesh);
 
-    // Mid bright supersonic flame cone (solid tapered silhouette so fire always reads strongly even when zoomed far out!)
     this.plumeMidMat = new THREE.ShaderMaterial({
       transparent: true,
       depthWrite: false,
@@ -245,12 +246,11 @@ export class FlightEffects {
       `,
     });
     const midGeo = new THREE.ConeGeometry(0.82, 0.86, 20, 1, false);
-    midGeo.rotateX(Math.PI); // tip pointing downward!
+    midGeo.rotateX(Math.PI);
     midGeo.translate(0, -0.43, 0);
     this.plumeMidMesh = new THREE.Mesh(midGeo, this.plumeMidMat);
     this.plumeGroup.add(this.plumeMidMesh);
 
-    // Incandescent white-hot inner supersonic core
     this.plumeCoreMat = new THREE.ShaderMaterial({
       transparent: true,
       depthWrite: false,
@@ -286,7 +286,6 @@ export class FlightEffects {
     this.plumeCoreMesh = new THREE.Mesh(coreGeo, this.plumeCoreMat);
     this.plumeGroup.add(this.plumeCoreMesh);
 
-    // Brilliant radiant nozzle flare billboard (ensures blazing fire beacon even when zoomed out to 1000m!)
     this.nozzleFlareMat = new THREE.SpriteMaterial({
       map: createEngineGlowSpriteTexture(),
       color: 0xffd28a,
@@ -299,12 +298,10 @@ export class FlightEffects {
     this.nozzleFlareSprite = new THREE.Sprite(this.nozzleFlareMat);
     this.nozzleFlareSprite.position.set(0, -0.08, 0);
     this.plumeGroup.add(this.nozzleFlareSprite);
-
     this.plumeGroup.visible = false;
-    this.root.add(this.plumeGroup);
 
     // =========================================================================
-    // 2. INCANDESCENT RE-ENTRY PLASMA BOW-SHOCK SHELL
+    // 2. INCANDESCENT RE-ENTRY PLASMA BOW-SHOCK SHELL (follows tilted capsule!)
     // =========================================================================
     this.reentryMat = new THREE.ShaderMaterial({
       transparent: true,
@@ -362,7 +359,6 @@ export class FlightEffects {
     const shockMesh = new THREE.Mesh(new THREE.LatheGeometry(shockPts, 28), this.reentryMat);
     this.reentryGroup.add(shockMesh);
     this.reentryGroup.visible = false;
-    this.root.add(this.reentryGroup);
 
     // =========================================================================
     // 3. SPLASHDOWN WATER-SPRAY FOAM RINGS
@@ -550,18 +546,26 @@ export class FlightEffects {
     p.color.copy(color);
   }
 
-  public triggerStageSepFlash(yPos: number): void {
+  public triggerStageSepFlash(rocketQuat?: THREE.Quaternion): void {
     for (let i = 0; i < 22; i++) {
       const a = (i / 22) * Math.PI * 2;
       const spd = 4 + Math.random() * 5;
-      this.tmpPos.set(Math.cos(a) * 1.5, yPos, Math.sin(a) * 1.5);
+      this.tmpPos.set(Math.cos(a) * 1.5, 0.2, Math.sin(a) * 1.5);
       this.tmpVel.set(Math.cos(a) * spd, (Math.random() - 0.5) * 3, Math.sin(a) * spd);
+      if (rocketQuat) {
+        this.tmpPos.applyQuaternion(rocketQuat);
+        this.tmpVel.applyQuaternion(rocketQuat);
+      }
       this.spawnSmoke(this.tmpPos, this.tmpVel, 0.85 + Math.random() * 0.4, 2.2, 7.5, 0.58, this.colorCryoGolden);
     }
     for (let i = 0; i < 16; i++) {
       const a = Math.random() * Math.PI * 2;
-      this.tmpPos.set(Math.cos(a) * 1.5, yPos, Math.sin(a) * 1.5);
+      this.tmpPos.set(Math.cos(a) * 1.5, 0.2, Math.sin(a) * 1.5);
       this.tmpVel.set(Math.cos(a) * 9, (Math.random() - 0.5) * 4, Math.sin(a) * 9);
+      if (rocketQuat) {
+        this.tmpPos.applyQuaternion(rocketQuat);
+        this.tmpVel.applyQuaternion(rocketQuat);
+      }
       this.spawnSpark(this.tmpPos, this.tmpVel, 0.35 + Math.random() * 0.25, 0.55, 0.05, this.colorFlameHot);
     }
   }
@@ -611,22 +615,24 @@ export class FlightEffects {
       retroBurstActive: boolean;
       activePlumeY: number;
       isStage2: boolean;
+      rocketQuat: THREE.Quaternion;
       spec: RocketSpec;
     }
   ): void {
-    const { phase, throttle, altitudeMeters, reentryHeat, retroBurstActive, activePlumeY, isStage2 } = params;
+    const { phase, throttle, altitudeMeters, reentryHeat, retroBurstActive, activePlumeY, isStage2, rocketQuat } =
+      params;
     const vacuumFactor = THREE.MathUtils.clamp((altitudeMeters - 22_000) / 55_000, 0, 1);
 
-    // 1. Always-consistent multi-layer rocket fire during ignition, Stage 1 burn, and Stage 2 burn
+    // 1. Multi-layer volumetric rocket fire (attached in rocket local frame so it tilts sideways seamlessly!)
     const showPlume =
       throttle > 0.02 && (phase === 'COUNTDOWN' || phase === 'STAGE1_ASCENT' || phase === 'STAGE2_ASCENT');
     this.plumeGroup.visible = showPlume;
     if (showPlume) {
       this.plumeGroup.position.set(0, activePlumeY, 0);
       const length = isStage2
-        ? THREE.MathUtils.lerp(13.0, 24.0, vacuumFactor) * (0.35 + 0.65 * throttle)
-        : THREE.MathUtils.lerp(18.0, 30.0, vacuumFactor) * (0.35 + 0.65 * throttle);
-      const width = isStage2 ? 1.35 : 1.75;
+        ? THREE.MathUtils.lerp(14.0, 26.0, vacuumFactor) * (0.35 + 0.65 * throttle)
+        : THREE.MathUtils.lerp(19.0, 32.0, vacuumFactor) * (0.35 + 0.65 * throttle);
+      const width = isStage2 ? 1.4 : 1.8;
       this.plumeGroup.scale.set(width, length, width);
 
       this.plumeOuterMat.uniforms.uTime.value = timeSec;
@@ -651,13 +657,12 @@ export class FlightEffects {
       this.plumeCoreMat.uniforms.uTime.value = timeSec;
       this.plumeCoreMat.uniforms.uIntensity.value = throttle;
 
-      // Scale radiant flare inversely with plumeGroup's Y stretch so it remains a crisp glowing halo around engine bells
-      const flareScale = (isStage2 ? 4.8 : 6.4) * (0.94 + 0.06 * Math.sin(timeSec * 52));
+      const flareScale = (isStage2 ? 5.2 : 6.8) * (0.94 + 0.06 * Math.sin(timeSec * 52));
       this.nozzleFlareSprite.scale.set(flareScale / width, flareScale / Math.max(1, length), 1);
-      this.nozzleFlareMat.opacity = 0.92 * throttle;
+      this.nozzleFlareMat.opacity = 0.94 * throttle;
     }
 
-    // 2. Glowing golden-orange re-entry plasma bow shock
+    // 2. Incandescent re-entry plasma bow shock (attached in capsule local frame!)
     this.reentryGroup.visible = reentryHeat > 0.02;
     if (this.reentryGroup.visible) {
       this.reentryGroup.position.set(0, 0, 0);
@@ -665,7 +670,7 @@ export class FlightEffects {
       this.reentryMat.uniforms.uHeat.value = reentryHeat;
     }
 
-    // 3. Visible golden-backlit wispy cryogenic vapor venting gently off tank on PAD_IDLE
+    // 3. Pad cryo-vapor wisps on PAD_IDLE & COUNTDOWN
     if (phase === 'PAD_IDLE' || phase === 'COUNTDOWN') {
       this.emitAccumCryo += dt * 18;
       while (this.emitAccumCryo >= 1) {
@@ -676,18 +681,18 @@ export class FlightEffects {
           this.tmpPos,
           this.tmpVel,
           2.2 + Math.random() * 1.1,
-          2.2,
-          8.6,
-          0.48,
+          2.4,
+          9.2,
+          0.5,
           this.colorCryoGolden
         );
       }
     }
 
-    // 4. Billowing golden-hour deluge steam & exhaust smoke
+    // 4. Exhaust deluge steam & tilted exhaust trail particles
     if (showPlume) {
-      if (altitudeMeters < 110) {
-        const padFactor = 1 - altitudeMeters / 110;
+      if (altitudeMeters < 140) {
+        const padFactor = 1 - altitudeMeters / 140;
         this.emitAccumSmoke += dt * (90 * throttle * padFactor);
         while (this.emitAccumSmoke >= 1) {
           this.emitAccumSmoke -= 1;
@@ -705,80 +710,82 @@ export class FlightEffects {
             this.colorDelugeSteam
           );
         }
-      } else if (!isStage2 && altitudeMeters < 28_000) {
+      } else if (!isStage2 && altitudeMeters < 32_000) {
         this.emitAccumSmoke += dt * (46 * throttle);
         while (this.emitAccumSmoke >= 1) {
           this.emitAccumSmoke -= 1;
           this.tmpPos.set((Math.random() - 0.5) * 1.5, activePlumeY - 5.0, (Math.random() - 0.5) * 1.5);
-          this.tmpVel.set((Math.random() - 0.5) * 3.8, -28 - Math.random() * 18, (Math.random() - 0.5) * 3.8);
+          this.tmpVel.set((Math.random() - 0.5) * 3.8, -32 - Math.random() * 20, (Math.random() - 0.5) * 3.8);
+          this.tmpPos.applyQuaternion(rocketQuat);
+          this.tmpVel.applyQuaternion(rocketQuat);
           this.spawnSmoke(
             this.tmpPos,
             this.tmpVel,
             1.0 + Math.random() * 0.6,
-            4.6,
-            16.0,
+            4.8,
+            16.5,
             0.42,
             this.colorDelugeSteam
           );
         }
       }
 
-      // Consistent streaming exhaust fire sparks
-      this.emitAccumSpark += dt * (isStage2 ? 36 : 58) * throttle;
+      // Consistent exhaust fire sparks streaming along the tilted nozzle axis
+      this.emitAccumSpark += dt * (isStage2 ? 38 : 60) * throttle;
       while (this.emitAccumSpark >= 1) {
         this.emitAccumSpark -= 1;
         const spread = isStage2 ? 1.45 : 1.2;
         this.tmpPos.set((Math.random() - 0.5) * spread, activePlumeY - 0.8, (Math.random() - 0.5) * spread);
-        this.tmpVel.set((Math.random() - 0.5) * 5, -26 - Math.random() * 22, (Math.random() - 0.5) * 5);
+        this.tmpVel.set((Math.random() - 0.5) * 5, -30 - Math.random() * 24, (Math.random() - 0.5) * 5);
+        this.tmpPos.applyQuaternion(rocketQuat);
+        this.tmpVel.applyQuaternion(rocketQuat);
         this.spawnSpark(
           this.tmpPos,
           this.tmpVel,
-          0.35 + Math.random() * 0.24,
-          isStage2 ? 0.72 : 0.9,
+          0.36 + Math.random() * 0.24,
+          isStage2 ? 0.72 : 0.92,
           0.08,
           isStage2 ? this.colorVacPlume : Math.random() > 0.35 ? this.colorFlameHot : this.colorFlameMid
         );
       }
     }
 
-    // 5. Crisp RCS retro-burn jets on LAND tap
+    // 5. Crisp RCS retro-burn jets firing forward/outward on LAND tap
     if (retroBurstActive) {
-      this.emitAccumSmoke += dt * 40;
+      this.emitAccumSmoke += dt * 42;
       while (this.emitAccumSmoke >= 1) {
         this.emitAccumSmoke -= 1;
         const a = Math.floor(Math.random() * 4) * (Math.PI / 2);
-        this.tmpPos.set(Math.cos(a) * 1.5, 1.2, Math.sin(a) * 1.5);
-        this.tmpVel.set(Math.cos(a) * 7.5, 3.0, Math.sin(a) * 7.5);
-        this.spawnSmoke(this.tmpPos, this.tmpVel, 0.6, 1.2, 4.5, 0.5, this.colorCryoGolden);
+        this.tmpPos.set(Math.cos(a) * 1.5, 1.2, Math.sin(a) * 1.5).applyQuaternion(rocketQuat);
+        this.tmpVel.set(Math.cos(a) * 7.5, -5.0, Math.sin(a) * 7.5).applyQuaternion(rocketQuat);
+        this.spawnSmoke(this.tmpPos, this.tmpVel, 0.6, 1.2, 4.5, 0.52, this.colorCryoGolden);
       }
-      this.emitAccumSpark += dt * 28;
+      this.emitAccumSpark += dt * 32;
       while (this.emitAccumSpark >= 1) {
         this.emitAccumSpark -= 1;
         const a = Math.floor(Math.random() * 4) * (Math.PI / 2);
-        this.tmpPos.set(Math.cos(a) * 1.55, 1.2, Math.sin(a) * 1.55);
-        this.tmpVel.set(Math.cos(a) * 11, 4.5, Math.sin(a) * 11);
-        this.spawnSpark(this.tmpPos, this.tmpVel, 0.22, 0.45, 0.05, this.colorFlameHot);
+        this.tmpPos.set(Math.cos(a) * 1.55, 1.2, Math.sin(a) * 1.55).applyQuaternion(rocketQuat);
+        this.tmpVel.set(Math.cos(a) * 11, -8.0, Math.sin(a) * 11).applyQuaternion(rocketQuat);
+        this.spawnSpark(this.tmpPos, this.tmpVel, 0.24, 0.48, 0.05, this.colorFlameHot);
       }
     }
 
-    // 6. Glowing re-entry plasma embers streaking upward past the dark obsidian capsule
+    // 6. Glowing re-entry plasma embers streaking backward along the tilted capsule wake!
     if (reentryHeat > 0.08) {
-      this.emitAccumSpark += dt * (75 * reentryHeat);
+      this.emitAccumSpark += dt * (78 * reentryHeat);
       while (this.emitAccumSpark >= 1) {
         this.emitAccumSpark -= 1;
         const a = Math.random() * Math.PI * 2;
         const r = 1.4 + Math.random() * 0.6;
-        this.tmpPos.set(Math.cos(a) * r, 0.1 + Math.random() * 0.5, Math.sin(a) * r);
-        this.tmpVel.set(
-          Math.cos(a) * (1.8 + Math.random() * 2.4),
-          16 + Math.random() * 14,
-          Math.sin(a) * (1.8 + Math.random() * 2.4)
-        );
+        this.tmpPos.set(Math.cos(a) * r, 0.1 + Math.random() * 0.5, Math.sin(a) * r).applyQuaternion(rocketQuat);
+        this.tmpVel
+          .set(Math.cos(a) * (1.8 + Math.random() * 2.4), 18 + Math.random() * 16, Math.sin(a) * (1.8 + Math.random() * 2.4))
+          .applyQuaternion(rocketQuat);
         this.spawnSpark(
           this.tmpPos,
           this.tmpVel,
           0.42 + Math.random() * 0.35,
-          0.52,
+          0.54,
           0.06,
           Math.random() > 0.3 ? this.colorPlasmaSpark : this.colorFlameHot
         );
@@ -798,7 +805,7 @@ export class FlightEffects {
       this.splashRingGroup.visible = false;
     }
 
-    // 8. Integrate soft wispy smoke billboards
+    // 8. Integrate wispy smoke sprites
     for (let i = 0; i < this.smokeCount; i++) {
       const p = this.smokeParticles[i];
       if (!p.active) {
@@ -842,7 +849,7 @@ export class FlightEffects {
     this.smokeGeometry.attributes.aRotation.needsUpdate = true;
     this.smokeGeometry.attributes.aColor.needsUpdate = true;
 
-    // 9. Integrate glowing sparks
+    // 9. Integrate glowing sparks aligned with their flight velocity vector!
     for (let i = 0; i < this.sparkCount; i++) {
       const p = this.sparkParticles[i];
       if (!p.active) continue;
@@ -858,7 +865,13 @@ export class FlightEffects {
       const t = p.age / p.maxAge;
       const s = THREE.MathUtils.lerp(p.startScale, p.endScale, t);
       this.dummy.position.copy(p.pos);
-      this.dummy.rotation.set(0, 0, 0);
+      if (p.vel.lengthSq() > 0.01) {
+        this.tmpAxis.copy(p.vel).normalize();
+        this.tmpQuat.setFromUnitVectors(this.upVec, this.tmpAxis);
+        this.dummy.quaternion.copy(this.tmpQuat);
+      } else {
+        this.dummy.quaternion.identity();
+      }
       this.dummy.scale.set(s * 0.55, s * 2.2, s * 0.55);
       this.dummy.updateMatrix();
       this.sparkInstanced.setMatrixAt(i, this.dummy.matrix);

@@ -53,7 +53,7 @@ jobs:
         working-directory: android
         run: |
           chmod +x gradlew
-          ./gradlew assembleDebug --build-cache --parallel --no-daemon
+          ./gradlew assembleDebug -PversionCode=${{ github.run_number }} --build-cache --parallel --no-daemon
 
       - name: Prepare properly named APK
         run: |
@@ -66,24 +66,28 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           COMMIT_MSG=$(git log -1 --pretty=%s)
-          NOTES="Direct Android APK download (no zip required).
-          
-          - **Build:** #${{ github.run_number }}
-          - **Commit:** \`${{ github.sha }}\` — ${COMMIT_MSG}
-          
-          Tap **TinyLiftoff.apk** below to download and install directly on Android."
+          VERSION_CODE="${{ github.run_number }}"
+          VERSION_NAME="1.0.${VERSION_CODE}"
+          NOTES=$(printf '%s\n' \
+            "Direct Android APK download (no zip required)." \
+            "" \
+            "- **Version:** \`v${VERSION_NAME}\` (versionCode \`${VERSION_CODE}\`)" \
+            "- **Build:** #${{ github.run_number }}" \
+            "- **Commit:** \`${{ github.sha }}\` — ${COMMIT_MSG}" \
+            "" \
+            "Tap **TinyLiftoff.apk** below to download and install or update directly on Android.")
 
           if gh release view latest >/dev/null 2>&1; then
             gh release upload latest TinyLiftoff.apk --clobber
             gh release edit latest \
               --target main \
-              --title "Tiny Liftoff (Build #${{ github.run_number }})" \
+              --title "Tiny Liftoff v${VERSION_NAME} (Build #${{ github.run_number }})" \
               --notes "$NOTES" \
               --latest
           else
             gh release create latest TinyLiftoff.apk \
               --target main \
-              --title "Tiny Liftoff (Build #${{ github.run_number }})" \
+              --title "Tiny Liftoff v${VERSION_NAME} (Build #${{ github.run_number }})" \
               --notes "$NOTES" \
               --latest
           fi
