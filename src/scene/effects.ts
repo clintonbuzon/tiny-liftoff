@@ -13,6 +13,8 @@ interface PooledSmokeSprite {
   peakOpacity: number;
   rotation: number;
   rotSpeed: number;
+  gravity: number;
+  floorY: number;
   color: THREE.Color;
 }
 
@@ -24,6 +26,8 @@ interface PooledSpark {
   maxAge: number;
   startScale: number;
   endScale: number;
+  gravity: number;
+  floorY: number;
   color: THREE.Color;
 }
 
@@ -107,6 +111,8 @@ export class FlightEffects {
   private splashRingGroup = new THREE.Group();
   private splashRings: Array<{ mesh: THREE.Mesh; mat: THREE.MeshBasicMaterial; phase: number }> = [];
   private splashBurstActive = false;
+  private splashRingMode: 'none' | 'water' | 'land' = 'none';
+  private landRingElapsed = 0;
 
   private readonly smokeCount = 280;
   private smokeParticles: PooledSmokeSprite[] = [];
@@ -139,6 +145,10 @@ export class FlightEffects {
   private readonly colorVacPlume = new THREE.Color(0xc48ff2);
   private readonly colorPlasmaSpark = new THREE.Color(0xff9e3b);
   private readonly colorSplashMist = new THREE.Color(0xdce6ec);
+  private readonly colorSplashWhite = new THREE.Color(0xf4f9fc);
+  private readonly colorLandDustWarm = new THREE.Color(0xc9a87c);
+  private readonly colorLandDustDark = new THREE.Color(0xa6845c);
+  private readonly colorRetroDust = new THREE.Color(0xe8d4b2);
 
   private emitAccumSmoke = 0;
   private emitAccumSpark = 0;
@@ -361,23 +371,24 @@ export class FlightEffects {
     this.reentryGroup.visible = false;
 
     // =========================================================================
-    // 3. SPLASHDOWN WATER-SPRAY FOAM RINGS
+    // 3. SPLASHDOWN WATER-SPRAY FOAM RINGS & LAND DUST SHOCKWAVE RINGS (4 staggered)
     // =========================================================================
-    const ringGeo = new THREE.RingGeometry(0.85, 1.15, 36);
+    const ringGeo = new THREE.RingGeometry(0.82, 1.18, 40);
     ringGeo.rotateX(-Math.PI / 2);
-    for (let i = 0; i < 3; i++) {
+    for (let i = 0; i < 4; i++) {
       const mat = new THREE.MeshBasicMaterial({
-        color: 0xdbe6ec,
+        color: 0xe6f3fa,
         transparent: true,
         opacity: 0,
         depthWrite: false,
         side: THREE.DoubleSide,
       });
       const mesh = new THREE.Mesh(ringGeo, mat);
-      mesh.position.y = -0.28;
+      mesh.position.y = 0;
       this.splashRingGroup.add(mesh);
-      this.splashRings.push({ mesh, mat, phase: i / 3 });
+      this.splashRings.push({ mesh, mat, phase: i / 4 });
     }
+    this.splashRingGroup.position.y = -0.32;
     this.splashRingGroup.visible = false;
     this.root.add(this.splashRingGroup);
 
@@ -403,6 +414,8 @@ export class FlightEffects {
         peakOpacity: 0.48,
         rotation: 0,
         rotSpeed: 0,
+        gravity: 0,
+        floorY: -1e9,
         color: new THREE.Color(0xffffff),
       });
       this.smokeOpacities[i] = 0;
@@ -492,6 +505,8 @@ export class FlightEffects {
         maxAge: 0.5,
         startScale: 0.5,
         endScale: 0.05,
+        gravity: 0,
+        floorY: -1e9,
         color: new THREE.Color(0xffaa33),
       });
       this.dummy.scale.setScalar(0);
@@ -509,7 +524,9 @@ export class FlightEffects {
     startSize: number,
     endSize: number,
     peakOpacity: number,
-    color: THREE.Color
+    color: THREE.Color,
+    gravity = 0,
+    floorY = -1e9
   ): void {
     const p = this.smokeParticles[this.smokeCursor];
     this.smokeCursor = (this.smokeCursor + 1) % this.smokeCount;
@@ -523,6 +540,8 @@ export class FlightEffects {
     p.peakOpacity = peakOpacity;
     p.rotation = Math.random() * Math.PI * 2;
     p.rotSpeed = (Math.random() - 0.5) * 0.7;
+    p.gravity = gravity;
+    p.floorY = floorY;
     p.color.copy(color);
   }
 
@@ -532,7 +551,9 @@ export class FlightEffects {
     maxAge: number,
     startScale: number,
     endScale: number,
-    color: THREE.Color
+    color: THREE.Color,
+    gravity = 0,
+    floorY = -1e9
   ): void {
     const p = this.sparkParticles[this.sparkCursor];
     this.sparkCursor = (this.sparkCursor + 1) % this.sparkCount;
@@ -543,10 +564,12 @@ export class FlightEffects {
     p.maxAge = maxAge;
     p.startScale = startScale;
     p.endScale = endScale;
+    p.gravity = gravity;
+    p.floorY = floorY;
     p.color.copy(color);
   }
 
-  public triggerStageSepFlash(rocketQuat?: THREE.Quaternion): void {
+  public triggerStageSepFlash(rocketWorldPos: THREE.Vector3, rocketQuat?: THREE.Quaternion): void {
     for (let i = 0; i < 22; i++) {
       const a = (i / 22) * Math.PI * 2;
       const spd = 4 + Math.random() * 5;
@@ -556,6 +579,7 @@ export class FlightEffects {
         this.tmpPos.applyQuaternion(rocketQuat);
         this.tmpVel.applyQuaternion(rocketQuat);
       }
+      this.tmpPos.add(rocketWorldPos);
       this.spawnSmoke(this.tmpPos, this.tmpVel, 0.85 + Math.random() * 0.4, 2.2, 7.5, 0.58, this.colorCryoGolden);
     }
     for (let i = 0; i < 16; i++) {
@@ -566,23 +590,191 @@ export class FlightEffects {
         this.tmpPos.applyQuaternion(rocketQuat);
         this.tmpVel.applyQuaternion(rocketQuat);
       }
+      this.tmpPos.add(rocketWorldPos);
       this.spawnSpark(this.tmpPos, this.tmpVel, 0.35 + Math.random() * 0.25, 0.55, 0.05, this.colorFlameHot);
     }
   }
 
   public triggerSplashdownBurst(): void {
     this.splashBurstActive = true;
-    for (let i = 0; i < 38; i++) {
-      const a = (i / 38) * Math.PI * 2 + Math.random() * 0.2;
-      const spd = 3.2 + Math.random() * 5.2;
-      this.tmpPos.set(Math.cos(a) * 1.4, -0.15, Math.sin(a) * 1.4);
-      this.tmpVel.set(Math.cos(a) * spd, 4.2 + Math.random() * 5.0, Math.sin(a) * spd);
-      this.spawnSmoke(this.tmpPos, this.tmpVel, 1.0 + Math.random() * 0.65, 2.4, 6.2, 0.62, this.colorSplashMist);
+    this.splashRingMode = 'water';
+    this.splashRingGroup.position.y = -0.32;
+    for (let i = 0; i < this.splashRings.length; i++) {
+      const ring = this.splashRings[i];
+      ring.mat.color.setHex(0xe8f5fc);
+      ring.mat.opacity = 0;
+      ring.phase = -i * 0.22;
+      ring.mesh.scale.set(1.2, 1, 1.2);
+    }
+
+    // 1. Tall vertical white water crown column shooting upward on plunge
+    for (let i = 0; i < 22; i++) {
+      const a = (i / 22) * Math.PI * 2 + Math.random() * 0.25;
+      const r = 0.65 + Math.random() * 0.85;
+      const outSpd = 1.1 + Math.random() * 2.5;
+      this.tmpPos.set(Math.cos(a) * r, -0.1, Math.sin(a) * r);
+      this.tmpVel.set(Math.cos(a) * outSpd, 9.2 + Math.random() * 7.2, Math.sin(a) * outSpd);
+      this.spawnSmoke(
+        this.tmpPos,
+        this.tmpVel,
+        1.15 + Math.random() * 0.6,
+        2.1,
+        5.8,
+        0.72,
+        this.colorSplashWhite,
+        10.5,
+        -0.35
+      );
+    }
+
+    // 2. Wider outward crown spray & billowing ocean mist
+    for (let i = 0; i < 36; i++) {
+      const a = (i / 36) * Math.PI * 2 + Math.random() * 0.18;
+      const r = 1.25 + Math.random() * 0.75;
+      const outSpd = 4.2 + Math.random() * 5.6;
+      this.tmpPos.set(Math.cos(a) * r, -0.18, Math.sin(a) * r);
+      this.tmpVel.set(Math.cos(a) * outSpd, 3.4 + Math.random() * 4.8, Math.sin(a) * outSpd);
+      this.spawnSmoke(
+        this.tmpPos,
+        this.tmpVel,
+        1.25 + Math.random() * 0.75,
+        2.5,
+        7.8,
+        0.62,
+        i % 3 === 0 ? this.colorSplashWhite : this.colorSplashMist,
+        7.6,
+        -0.35
+      );
+    }
+
+    // 3. Crisp glistening splash droplets arcing through the air
+    for (let i = 0; i < 18; i++) {
+      const a = Math.random() * Math.PI * 2;
+      const r = 1.0 + Math.random() * 0.8;
+      const outSpd = 4.5 + Math.random() * 5.5;
+      this.tmpPos.set(Math.cos(a) * r, 0.05, Math.sin(a) * r);
+      this.tmpVel.set(Math.cos(a) * outSpd, 7.5 + Math.random() * 7.0, Math.sin(a) * outSpd);
+      this.spawnSpark(
+        this.tmpPos,
+        this.tmpVel,
+        0.75 + Math.random() * 0.45,
+        0.42,
+        0.1,
+        this.colorSplashWhite,
+        14.0,
+        -0.35
+      );
+    }
+  }
+
+  public triggerLandRetroPuff(rocketWorldPos: THREE.Vector3, rocketQuat?: THREE.Quaternion): void {
+    // Soyuz-style soft-landing retro-cushion flame sparks firing downward from heat shield
+    for (let i = 0; i < 20; i++) {
+      const a = (i / 20) * Math.PI * 2 + Math.random() * 0.2;
+      const r = 0.25 + Math.random() * 0.65;
+      const outSpd = 4.5 + Math.random() * 5.5;
+      this.tmpPos.set(Math.cos(a) * r, -0.15, Math.sin(a) * r);
+      this.tmpVel.set(Math.cos(a) * outSpd, -7.0 - Math.random() * 5.5, Math.sin(a) * outSpd);
+      if (rocketQuat) {
+        this.tmpPos.applyQuaternion(rocketQuat);
+        this.tmpVel.applyQuaternion(rocketQuat);
+      }
+      this.tmpPos.add(rocketWorldPos);
+      this.spawnSpark(
+        this.tmpPos,
+        this.tmpVel,
+        0.24 + Math.random() * 0.16,
+        0.75 + Math.random() * 0.3,
+        0.08,
+        i % 2 === 0 ? this.colorFlameHot : this.colorFlameMid,
+        0,
+        -1e9
+      );
+    }
+
+    // Warm kicked-up retro exhaust & ground cushion dust puff
+    for (let i = 0; i < 22; i++) {
+      const a = (i / 22) * Math.PI * 2 + Math.random() * 0.22;
+      const r = 0.45 + Math.random() * 0.85;
+      const outSpd = 5.5 + Math.random() * 5.5;
+      this.tmpPos.set(Math.cos(a) * r, -0.25, Math.sin(a) * r);
+      this.tmpVel.set(Math.cos(a) * outSpd, -3.2 + Math.random() * 4.5, Math.sin(a) * outSpd);
+      if (rocketQuat) {
+        this.tmpPos.applyQuaternion(rocketQuat);
+        this.tmpVel.applyQuaternion(rocketQuat);
+      }
+      this.tmpPos.add(rocketWorldPos);
+      this.spawnSmoke(
+        this.tmpPos,
+        this.tmpVel,
+        0.7 + Math.random() * 0.45,
+        1.8,
+        6.8,
+        0.6,
+        this.colorRetroDust,
+        1.2,
+        0.15
+      );
+    }
+  }
+
+  public triggerLandTouchdownBurst(): void {
+    this.splashBurstActive = true;
+    this.splashRingMode = 'land';
+    this.landRingElapsed = 0;
+    this.splashRingGroup.position.y = 0.08;
+    for (let i = 0; i < this.splashRings.length; i++) {
+      const ring = this.splashRings[i];
+      ring.mat.color.setHex(0xcfb28a);
+      ring.mat.opacity = 0;
+      ring.phase = 0;
+      ring.mesh.scale.set(1.2, 1, 1.2);
+    }
+
+    // 44 warm sandy-brown / tan wispy dust sprites billowing radially across coastal ground
+    for (let i = 0; i < 44; i++) {
+      const a = (i / 44) * Math.PI * 2 + (Math.random() - 0.5) * 0.16;
+      const r = 1.05 + Math.random() * 0.85;
+      const outSpd = 4.2 + Math.random() * 6.0;
+      this.tmpPos.set(Math.cos(a) * r, 0.18 + Math.random() * 0.35, Math.sin(a) * r);
+      this.tmpVel.set(Math.cos(a) * outSpd, 1.2 + Math.random() * 2.9, Math.sin(a) * outSpd);
+      this.spawnSmoke(
+        this.tmpPos,
+        this.tmpVel,
+        1.55 + Math.random() * 0.95,
+        2.3 + Math.random() * 0.9,
+        9.2 + Math.random() * 4.5,
+        0.64,
+        i % 3 === 0 ? this.colorLandDustDark : i % 3 === 1 ? this.colorLandDustWarm : this.colorRetroDust,
+        0.85,
+        0.18
+      );
+    }
+
+    // Small flying gravel & kicked-up soil sparks arcing outward on touchdown
+    for (let i = 0; i < 28; i++) {
+      const a = Math.random() * Math.PI * 2;
+      const r = 1.0 + Math.random() * 0.7;
+      const outSpd = 4.5 + Math.random() * 6.8;
+      this.tmpPos.set(Math.cos(a) * r, 0.15 + Math.random() * 0.25, Math.sin(a) * r);
+      this.tmpVel.set(Math.cos(a) * outSpd, 3.8 + Math.random() * 5.2, Math.sin(a) * outSpd);
+      this.spawnSpark(
+        this.tmpPos,
+        this.tmpVel,
+        0.65 + Math.random() * 0.55,
+        0.28 + Math.random() * 0.18,
+        0.08,
+        i % 2 === 0 ? this.colorLandDustDark : this.colorLandDustWarm,
+        13.5,
+        0.05
+      );
     }
   }
 
   public reset(): void {
     this.splashBurstActive = false;
+    this.splashRingMode = 'none';
+    this.landRingElapsed = 0;
     this.splashRingGroup.visible = false;
     this.plumeGroup.visible = false;
     this.reentryGroup.visible = false;
@@ -615,12 +807,22 @@ export class FlightEffects {
       retroBurstActive: boolean;
       activePlumeY: number;
       isStage2: boolean;
+      rocketWorldPos: THREE.Vector3;
       rocketQuat: THREE.Quaternion;
       spec: RocketSpec;
     }
   ): void {
-    const { phase, throttle, altitudeMeters, reentryHeat, retroBurstActive, activePlumeY, isStage2, rocketQuat } =
-      params;
+    const {
+      phase,
+      throttle,
+      altitudeMeters,
+      reentryHeat,
+      retroBurstActive,
+      activePlumeY,
+      isStage2,
+      rocketWorldPos,
+      rocketQuat,
+    } = params;
     const vacuumFactor = THREE.MathUtils.clamp((altitudeMeters - 22_000) / 55_000, 0, 1);
 
     // 1. Multi-layer volumetric rocket fire (attached in rocket local frame so it tilts sideways seamlessly!)
@@ -689,7 +891,7 @@ export class FlightEffects {
       }
     }
 
-    // 4. Exhaust deluge steam & tilted exhaust trail particles
+    // 4. Exhaust deluge steam & razor-aligned tilted exhaust trail particles
     if (showPlume) {
       if (altitudeMeters < 140) {
         const padFactor = 1 - altitudeMeters / 140;
@@ -714,9 +916,10 @@ export class FlightEffects {
         this.emitAccumSmoke += dt * (46 * throttle);
         while (this.emitAccumSmoke >= 1) {
           this.emitAccumSmoke -= 1;
-          this.tmpPos.set((Math.random() - 0.5) * 1.5, activePlumeY - 5.0, (Math.random() - 0.5) * 1.5);
-          this.tmpVel.set((Math.random() - 0.5) * 3.8, -32 - Math.random() * 20, (Math.random() - 0.5) * 3.8);
-          this.tmpPos.applyQuaternion(rocketQuat);
+          // Tight ±0.65m lateral spread right behind nozzle, rotated & translated to true world nozzle pos
+          this.tmpPos.set((Math.random() - 0.5) * 1.3, activePlumeY - 3.0, (Math.random() - 0.5) * 1.3);
+          this.tmpVel.set((Math.random() - 0.5) * 2.4, -32 - Math.random() * 20, (Math.random() - 0.5) * 2.4);
+          this.tmpPos.applyQuaternion(rocketQuat).add(rocketWorldPos);
           this.tmpVel.applyQuaternion(rocketQuat);
           this.spawnSmoke(
             this.tmpPos,
@@ -730,14 +933,14 @@ export class FlightEffects {
         }
       }
 
-      // Consistent exhaust fire sparks streaming along the tilted nozzle axis
+      // Consistent exhaust fire sparks streaming razor-aligned out of the tilted nozzle core
       this.emitAccumSpark += dt * (isStage2 ? 38 : 60) * throttle;
       while (this.emitAccumSpark >= 1) {
         this.emitAccumSpark -= 1;
-        const spread = isStage2 ? 1.45 : 1.2;
-        this.tmpPos.set((Math.random() - 0.5) * spread, activePlumeY - 0.8, (Math.random() - 0.5) * spread);
-        this.tmpVel.set((Math.random() - 0.5) * 5, -30 - Math.random() * 24, (Math.random() - 0.5) * 5);
-        this.tmpPos.applyQuaternion(rocketQuat);
+        const spread = isStage2 ? 1.1 : 1.3; // ±0.55m / ±0.65m lateral spread
+        this.tmpPos.set((Math.random() - 0.5) * spread, activePlumeY - 1.5, (Math.random() - 0.5) * spread);
+        this.tmpVel.set((Math.random() - 0.5) * 3.2, -30 - Math.random() * 24, (Math.random() - 0.5) * 3.2);
+        this.tmpPos.applyQuaternion(rocketQuat).add(rocketWorldPos);
         this.tmpVel.applyQuaternion(rocketQuat);
         this.spawnSpark(
           this.tmpPos,
@@ -756,7 +959,10 @@ export class FlightEffects {
       while (this.emitAccumSmoke >= 1) {
         this.emitAccumSmoke -= 1;
         const a = Math.floor(Math.random() * 4) * (Math.PI / 2);
-        this.tmpPos.set(Math.cos(a) * 1.5, 1.2, Math.sin(a) * 1.5).applyQuaternion(rocketQuat);
+        this.tmpPos
+          .set(Math.cos(a) * 1.5, 1.2, Math.sin(a) * 1.5)
+          .applyQuaternion(rocketQuat)
+          .add(rocketWorldPos);
         this.tmpVel.set(Math.cos(a) * 7.5, -5.0, Math.sin(a) * 7.5).applyQuaternion(rocketQuat);
         this.spawnSmoke(this.tmpPos, this.tmpVel, 0.6, 1.2, 4.5, 0.52, this.colorCryoGolden);
       }
@@ -764,7 +970,10 @@ export class FlightEffects {
       while (this.emitAccumSpark >= 1) {
         this.emitAccumSpark -= 1;
         const a = Math.floor(Math.random() * 4) * (Math.PI / 2);
-        this.tmpPos.set(Math.cos(a) * 1.55, 1.2, Math.sin(a) * 1.55).applyQuaternion(rocketQuat);
+        this.tmpPos
+          .set(Math.cos(a) * 1.55, 1.2, Math.sin(a) * 1.55)
+          .applyQuaternion(rocketQuat)
+          .add(rocketWorldPos);
         this.tmpVel.set(Math.cos(a) * 11, -8.0, Math.sin(a) * 11).applyQuaternion(rocketQuat);
         this.spawnSpark(this.tmpPos, this.tmpVel, 0.24, 0.48, 0.05, this.colorFlameHot);
       }
@@ -777,7 +986,10 @@ export class FlightEffects {
         this.emitAccumSpark -= 1;
         const a = Math.random() * Math.PI * 2;
         const r = 1.4 + Math.random() * 0.6;
-        this.tmpPos.set(Math.cos(a) * r, 0.1 + Math.random() * 0.5, Math.sin(a) * r).applyQuaternion(rocketQuat);
+        this.tmpPos
+          .set(Math.cos(a) * r, 0.1 + Math.random() * 0.5, Math.sin(a) * r)
+          .applyQuaternion(rocketQuat)
+          .add(rocketWorldPos);
         this.tmpVel
           .set(Math.cos(a) * (1.8 + Math.random() * 2.4), 18 + Math.random() * 16, Math.sin(a) * (1.8 + Math.random() * 2.4))
           .applyQuaternion(rocketQuat);
@@ -792,14 +1004,45 @@ export class FlightEffects {
       }
     }
 
-    // 7. Concentric splashdown water-foam rings
+    // 7. Concentric splashdown water-foam rings (4 staggered) OR expanding land dust shockwave ring
     if (phase === 'LANDED' && this.splashBurstActive) {
-      this.splashRingGroup.visible = true;
-      for (const ring of this.splashRings) {
-        ring.phase = (ring.phase + dt * 0.42) % 1;
-        const s = 1.5 + ring.phase * 7.8;
-        ring.mesh.scale.set(s, 1, s);
-        ring.mat.opacity = Math.sin(ring.phase * Math.PI) * 0.55;
+      if (this.splashRingMode === 'water') {
+        this.splashRingGroup.visible = true;
+        for (const ring of this.splashRings) {
+          ring.phase += dt * 0.44;
+          if (ring.phase < 0) {
+            ring.mat.opacity = 0;
+            continue;
+          }
+          if (ring.phase >= 1) {
+            ring.phase %= 1;
+          }
+          const s = 1.35 + ring.phase * 10.2;
+          ring.mesh.scale.set(s, 1, s);
+          ring.mat.opacity = Math.sin(ring.phase * Math.PI) * (0.64 - 0.14 * ring.phase);
+        }
+      } else if (this.splashRingMode === 'land') {
+        this.landRingElapsed += dt;
+        const duration = 2.1;
+        this.splashRingGroup.visible = this.landRingElapsed < duration + 0.35;
+        for (let i = 0; i < this.splashRings.length; i++) {
+          const ring = this.splashRings[i];
+          if (i >= 2) {
+            ring.mat.opacity = 0;
+            continue;
+          }
+          const localT = (this.landRingElapsed - i * 0.24) / duration;
+          if (localT <= 0 || localT >= 1) {
+            ring.mat.opacity = 0;
+            continue;
+          }
+          const easeOut = 1 - Math.pow(1 - localT, 2.2);
+          const s = 1.4 + easeOut * (i === 0 ? 13.5 : 10.2);
+          ring.mesh.scale.set(s, 1, s);
+          ring.mat.opacity = Math.pow(1 - localT, 1.45) * (i === 0 ? 0.52 : 0.36);
+        }
+      } else {
+        this.splashRingGroup.visible = false;
       }
     } else {
       this.splashRingGroup.visible = false;
@@ -822,8 +1065,14 @@ export class FlightEffects {
 
       p.pos.addScaledVector(p.vel, dt);
       p.vel.multiplyScalar(Math.max(0, 1 - dt * 0.95));
-      if (phase === 'LANDED') {
-        p.vel.y -= 8.5 * dt;
+      if (p.gravity !== 0) {
+        p.vel.y -= p.gravity * dt;
+      }
+      if (p.pos.y < p.floorY) {
+        p.pos.y = p.floorY;
+        if (p.vel.y < 0) {
+          p.vel.y *= -0.12;
+        }
       }
       p.rotation += p.rotSpeed * dt;
 
@@ -862,6 +1111,17 @@ export class FlightEffects {
         continue;
       }
       p.pos.addScaledVector(p.vel, dt);
+      if (p.gravity !== 0) {
+        p.vel.y -= p.gravity * dt;
+      }
+      if (p.pos.y < p.floorY) {
+        p.pos.y = p.floorY;
+        if (p.vel.y < 0) {
+          p.vel.y *= -0.25;
+          p.vel.x *= 0.6;
+          p.vel.z *= 0.6;
+        }
+      }
       const t = p.age / p.maxAge;
       const s = THREE.MathUtils.lerp(p.startScale, p.endScale, t);
       this.dummy.position.copy(p.pos);

@@ -1,19 +1,28 @@
 import * as THREE from 'three';
 import type { FlightPhase } from '../core/stateMachine';
-import { createGlobalCloudsTexture, createSatelliteEarthTexture } from './earthMap';
+import { createGlobalCloudsTexture, createSatelliteEarthTexture, isLandAt } from './earthMap';
 
-// True planetary scale in Pass 1 (1 planet unit = 1 km)
-const R_EARTH_KM = 6371.0;
-const R_EARTH_M = 6_371_000;
-const R_CLOUDS_KM = 6383.0;
-const R_SURFACE_HAZE_KM = 6394.0;
-const R_ATMO_HALO_KM = 6485.0;
+// Visual planetary scale in Pass 1 (1 planet unit = 1 km) for smooth round curvature
+// and crisp visibility of Philippines, Taiwan, Japan, and Korea from ascent through orbit.
+const R_PLANET_KM = 1_150.0;
+const R_CLOUDS_KM = R_PLANET_KM * 1.005;
+const R_ATMO_RIM_KM = R_PLANET_KM * 1.022;
+const ATMO_RIM_THICKNESS_KM = R_ATMO_RIM_KM - R_PLANET_KM;
+const ATMO_RIM_HORIZON_MU = Math.sqrt(1 - Math.pow(R_PLANET_KM / R_ATMO_RIM_KM, 2));
+
+// True Earth radius (meters) for authentic great-circle orbital ground-track progression
+const R_EARTH_ORBIT_M = 6_371_000;
 
 // Manila Bay Spaceport coordinates (Manila, Philippines)
 const MANILA_LAT_DEG = 14.5995;
 const MANILA_LON_DEG = 120.9842;
 
-const SUN_DIRECTION = new THREE.Vector3(110, 42, 48).normalize();
+// Gentle 24 deg North-of-East launch azimuth so ascent & orbit sweep cleanly past
+// Northern Luzon, Taiwan, Korea, and Japan while world +X stays aligned with flight direction.
+const ORBIT_INCLINATION_RAD = THREE.MathUtils.degToRad(24);
+
+// High, balanced, glare-free Western Pacific daylight sun direction
+const SUN_DIRECTION = new THREE.Vector3(90, 95, 45).normalize();
 
 function seeded(i: number): number {
   const x = Math.sin(i * 91.3 + 17.7) * 43758.5453;
@@ -48,10 +57,9 @@ function smoothstep(edge0: number, edge1: number, x: number): number {
  *
  *   With M = [east, up, south] as column vectors, R = M^T maps:
  *     R * east  = (+1, 0,  0)  [World +X = East toward Luzon / Pacific]
- *     R * up    = ( 0, +1, 0)  [World +Y = Up; Manila sits at (0, +6371, 0)]
+ *     R * up    = ( 0, +1, 0)  [World +Y = Up; Manila sits at (0, +R, 0)]
  *     R * north = ( 0, 0, -1)  [World -Z = North toward Bataan / Taiwan / Japan]
  *     R * south = ( 0, 0, +1)  [World +Z = South toward Cavite / Visayas / Mindanao]
- *   (Equivalent Euler decomposition: R_x(latRad - π/2) * R_y(-lonRad - π/2).)
  */
 function computeManilaAlignmentQuaternion(latDeg: number, lonDeg: number): THREE.Quaternion {
   const lat = THREE.MathUtils.degToRad(latDeg);
@@ -133,7 +141,7 @@ function createCoastalScrubTexture(): THREE.CanvasTexture {
   canvas.height = h;
   const ctx = canvas.getContext('2d')!;
 
-  ctx.fillStyle = '#4e563c';
+  ctx.fillStyle = '#5a6345';
   ctx.fillRect(0, 0, w, h);
 
   for (let i = 0; i < 1600; i++) {
@@ -143,10 +151,10 @@ function createCoastalScrubTexture(): THREE.CanvasTexture {
     const ry = 2 + seeded(i * 4 + 3) * 9;
     ctx.fillStyle =
       i % 5 === 0
-        ? 'rgba(170, 152, 122, 0.22)'
+        ? 'rgba(176, 158, 126, 0.20)'
         : i % 3 === 0
-          ? 'rgba(48, 60, 38, 0.34)'
-          : 'rgba(84, 90, 58, 0.26)';
+          ? 'rgba(52, 64, 40, 0.30)'
+          : 'rgba(92, 98, 64, 0.24)';
     ctx.beginPath();
     ctx.ellipse(x, y, rx, ry, seeded(i * 9) * Math.PI, 0, Math.PI * 2);
     ctx.fill();
@@ -169,21 +177,21 @@ function createOceanWaveTexture(): THREE.CanvasTexture {
   canvas.height = h;
   const ctx = canvas.getContext('2d')!;
 
-  // Tuned to blend seamlessly with Manila Bay / South China Sea planet bathymetry
-  ctx.fillStyle = '#1b4768';
+  // Neutral subtle marine wave modulation multiplied by #173f5e material tint (zero sun glare streaks)
+  ctx.fillStyle = '#d4e0e8';
   ctx.fillRect(0, 0, w, h);
 
-  for (let i = 0; i < 1100; i++) {
+  for (let i = 0; i < 950; i++) {
     const x = seeded(i * 5) * w;
     const y = seeded(i * 5 + 1) * h;
-    const len = 16 + seeded(i * 5 + 2) * 58;
-    const thick = 1.4 + seeded(i * 5 + 3) * 2.6;
+    const len = 18 + seeded(i * 5 + 2) * 56;
+    const thick = 1.6 + seeded(i * 5 + 3) * 2.6;
     ctx.fillStyle =
-      i % 6 === 0
-        ? 'rgba(232, 206, 170, 0.14)'
+      i % 3 === 0
+        ? 'rgba(244, 250, 255, 0.14)'
         : i % 2 === 0
-          ? 'rgba(56, 108, 138, 0.22)'
-          : 'rgba(12, 30, 50, 0.26)';
+          ? 'rgba(170, 194, 210, 0.20)'
+          : 'rgba(120, 146, 166, 0.18)';
     ctx.fillRect(x, y, len, thick);
   }
 
@@ -191,7 +199,7 @@ function createOceanWaveTexture(): THREE.CanvasTexture {
   tex.colorSpace = THREE.SRGBColorSpace;
   tex.wrapS = THREE.RepeatWrapping;
   tex.wrapT = THREE.RepeatWrapping;
-  tex.repeat.set(54, 54);
+  tex.repeat.set(64, 64);
   tex.anisotropy = 4;
   return tex;
 }
@@ -205,17 +213,17 @@ function createSoftCloudTexture(): THREE.CanvasTexture {
   ctx.clearRect(0, 0, size, size);
 
   const puffs = [
-    { x: 128, y: 126, r: 78, a: 0.52 },
-    { x: 86, y: 138, r: 58, a: 0.42 },
-    { x: 172, y: 136, r: 56, a: 0.42 },
-    { x: 112, y: 102, r: 54, a: 0.38 },
-    { x: 152, y: 108, r: 52, a: 0.36 },
+    { x: 128, y: 126, r: 78, a: 0.44 },
+    { x: 86, y: 138, r: 58, a: 0.36 },
+    { x: 172, y: 136, r: 56, a: 0.36 },
+    { x: 112, y: 102, r: 54, a: 0.32 },
+    { x: 152, y: 108, r: 52, a: 0.30 },
   ];
   for (const p of puffs) {
     const grad = ctx.createRadialGradient(p.x, p.y, p.r * 0.1, p.x, p.y, p.r);
-    grad.addColorStop(0, `rgba(255, 246, 232, ${p.a})`);
-    grad.addColorStop(0.55, `rgba(232, 224, 214, ${p.a * 0.55})`);
-    grad.addColorStop(1, 'rgba(200, 198, 196, 0)');
+    grad.addColorStop(0, `rgba(248, 248, 248, ${p.a})`);
+    grad.addColorStop(0.55, `rgba(224, 230, 236, ${p.a * 0.52})`);
+    grad.addColorStop(1, 'rgba(200, 210, 220, 0)');
     ctx.fillStyle = grad;
     ctx.beginPath();
     ctx.arc(p.x, p.y, p.r, 0, Math.PI * 2);
@@ -358,17 +366,114 @@ function createSculptedIslandMesh(
   return mesh;
 }
 
+interface FadeMaterialEntry {
+  mat: THREE.MeshStandardMaterial;
+  baseOpacity: number;
+  baseTransparent: boolean;
+  baseDepthWrite: boolean;
+}
+
 /**
- * Dual-Pass True-Scale Planetary Earth (1 unit = 1 km, R = 6371 km) +
- * Local 1:1m Golden-Hour Manila Bay, Philippines Coastal Launch Environment.
+ * Generates a sunlit coastal island landing plateau (radius ~180 m):
+ * - Flat weathered coastal meadow & sandy-dirt touchdown clearing at y = -0.04 around (0, 0)
+ * - Gentle muted olive hills framing the perimeter
+ * - Smooth sandy beach rim sloping gracefully down beneath the coastal ocean
+ */
+function createLandingPlateauMesh(material: THREE.MeshStandardMaterial): THREE.Mesh {
+  const geo = new THREE.PlaneGeometry(400, 400, 44, 44);
+  geo.rotateX(-Math.PI / 2);
+
+  const pos = geo.attributes.position;
+  const colors = new Float32Array(pos.count * 3);
+
+  const clearingCol = new THREE.Color(0x9b8c6e);
+  const meadowCol = new THREE.Color(0x636e48);
+  const hillCol = new THREE.Color(0x465437);
+  const ridgeCol = new THREE.Color(0x6c685a);
+  const sandCol = new THREE.Color(0xc5b28e);
+  const tmpCol = new THREE.Color();
+
+  for (let i = 0; i < pos.count; i++) {
+    const x = pos.getX(i);
+    const z = pos.getZ(i);
+    const r = Math.hypot(x, z);
+    const ang = Math.atan2(z, x);
+
+    // Organic coastal outline (~180 m nominal radius)
+    const outlineMod =
+      1.0 +
+      0.09 * Math.sin(ang * 2 + 0.7) +
+      0.06 * Math.cos(ang * 3 - 1.1) +
+      0.04 * Math.sin(ang * 5 + 0.4);
+    const nr = r / (180 * outlineMod);
+
+    let y: number;
+    if (nr < 0.20) {
+      // Completely level central touchdown clearing (r <= ~36 m)
+      y = -0.04;
+    } else if (nr < 0.78) {
+      // Gentle coastal meadow transitioning into rolling muted olive hills on the outer rim
+      const hillRing = smoothstep(0.22, 0.52, nr) * (1 - smoothstep(0.60, 0.80, nr));
+      // Leave an inviting lower coastal view to the SE while framing W/N/E with soft hills
+      const viewGap = 0.42 + 0.58 * (0.5 - 0.5 * Math.sin(ang - 0.65));
+      const ridgeWave =
+        0.55 +
+        0.30 * Math.sin(ang * 3 + 1.2) +
+        0.15 * Math.cos(x * 0.045 - z * 0.038);
+      const hillH = hillRing * viewGap * ridgeWave * 14.5;
+      const meadowUndul = smoothstep(0.20, 0.36, nr) * (Math.sin(x * 0.03) * Math.cos(z * 0.03) * 0.45);
+      y = -0.04 + hillH + meadowUndul;
+    } else if (nr < 1.05) {
+      // Smooth sandy beach rim sloping gently down from meadow level into the ocean (-3.2 m)
+      const beachT = smoothstep(0.76, 1.04, nr);
+      y = THREE.MathUtils.lerp(-0.04, -4.4, beachT);
+    } else {
+      y = -4.6;
+    }
+
+    pos.setY(i, y);
+
+    if (nr < 0.19) {
+      // Weathered sandy-dirt & coastal grass touchdown clearing
+      const dirtMix = 1 - smoothstep(0.08, 0.19, nr);
+      tmpCol.copy(meadowCol).lerp(clearingCol, dirtMix * 0.78);
+    } else if (y < -0.55) {
+      const sandT = smoothstep(-0.55, -2.4, y);
+      tmpCol.copy(meadowCol).lerp(sandCol, sandT);
+    } else if (y < 5.5) {
+      const hillT = smoothstep(0.4, 5.5, y);
+      tmpCol.copy(meadowCol).lerp(hillCol, hillT);
+    } else {
+      const ridgeT = smoothstep(5.5, 13.5, y);
+      tmpCol.copy(hillCol).lerp(ridgeCol, ridgeT * 0.45);
+    }
+
+    colors[i * 3] = tmpCol.r;
+    colors[i * 3 + 1] = tmpCol.g;
+    colors[i * 3 + 2] = tmpCol.b;
+  }
+
+  geo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+  geo.computeVertexNormals();
+
+  const mesh = new THREE.Mesh(geo, material);
+  mesh.receiveShadow = true;
+  return mesh;
+}
+
+/**
+ * Dual-Pass Planetary Earth (1 unit = 1 km, smooth R = 1,150 km visual globe) +
+ * Local 1:1m Manila Bay Spaceport & Dual Water/Land Touchdown Environment.
  *
  * Pass 1 (`planetScene`): Rendered with `planetCamera` (1 unit = 1 km) showing the
- *   true-scale 6,371 km satellite Earth globe aligned directly under Manila Bay
- *   (14.5995°N, 120.9842°E), global cloud deck, Rayleigh/Mie atmospheric scattering limb,
- *   sky-to-space atmosphere dome, and twinkling starfield.
+ *   high-tessellation matte satellite Earth globe aligned directly under Manila Bay
+ *   (14.5995°N, 120.9842°E) with Philippines, Taiwan, Korea, and Japan clearly visible,
+ *   subtle orbital cloud wisps, a single whisper-thin blue atmospheric limb, calm
+ *   glare-free sky-to-space dome, and crisp twinkling starfield.
  * Pass 2 (`root` in main scene): Local 1:1m offshore Manila Bay launchpad island,
  *   gunmetal steel gantry tower, Corregidor/Bataan/Cavite coastal landmarks,
- *   radially feathered animated coastal ocean, and golden-hour troposphere clouds.
+ *   calm marine coastal ocean, sunlit coastal island landing plateau (for land
+ *   touchdowns), and troposphere clouds — all smoothly fading before orbital view.
  */
 export class SpaceEnvironment {
   public readonly planetScene = new THREE.Scene();
@@ -376,15 +481,12 @@ export class SpaceEnvironment {
 
   // Pass 1: Planetary scene objects (1 unit = 1 km)
   private planetSunLight: THREE.DirectionalLight;
-  private planetHemiLight: THREE.HemisphereLight;
 
   private skyUniforms: {
     uTopColor: { value: THREE.Color };
     uMidColor: { value: THREE.Color };
     uHorizonColor: { value: THREE.Color };
     uBottomColor: { value: THREE.Color };
-    uSunDir: { value: THREE.Vector3 };
-    uSpaceFactor: { value: number };
   };
   private skyMesh: THREE.Mesh;
   private starPoints: THREE.Points;
@@ -395,15 +497,24 @@ export class SpaceEnvironment {
   private earthSphere: THREE.Mesh;
   private globalCloudsMesh: THREE.Mesh;
   private globalCloudsMat: THREE.MeshStandardMaterial;
-  private surfaceHazeMat: THREE.ShaderMaterial;
-  private atmoHaloMat: THREE.ShaderMaterial;
+  private atmoRimMesh: THREE.Mesh;
+  private atmoRimMat: THREE.ShaderMaterial;
 
-  // Pass 2: Local 1:1m Manila Bay Spaceport objects
+  // Base orientation quaternions (Manila at +Y, ENE launch azimuth along +X) for exact isLandBeneath sync
+  private readonly earthBaseQuat = new THREE.Quaternion();
+  private readonly earthBaseInvQuat = new THREE.Quaternion();
+  private readonly tmpSubPoint = new THREE.Vector3();
+
+  // Pass 2: Local 1:1m Manila Bay Spaceport & Landing Terrain objects
   private launchSiteGroup = new THREE.Group();
   private islandGroup = new THREE.Group();
   private archipelagoGroup = new THREE.Group();
+  private landingLandGroup = new THREE.Group();
   private umbilicalArmPivot = new THREE.Group();
   private lowerUmbilicalPivot = new THREE.Group();
+
+  private localFadeMaterials: FadeMaterialEntry[] = [];
+  private lastTerrainFadeMode: 'solid' | 'fading' = 'solid';
 
   private coastalOceanMesh: THREE.Mesh;
   private coastalOceanMat: THREE.MeshStandardMaterial;
@@ -419,51 +530,42 @@ export class SpaceEnvironment {
     driftSpeed: number;
   }> = [];
 
-  // Sky palette (Golden-Hour Manila Bay -> Deep Cobalt Stratosphere -> Starry Space)
-  private readonly dayTop = new THREE.Color(0x364d68);
-  private readonly dayMid = new THREE.Color(0x7c8e9e);
-  private readonly dayHorizon = new THREE.Color(0xdfc09a);
-  private readonly dayBottom = new THREE.Color(0x1f3d59);
+  // Calm, glare-free sky palette transitioning cleanly to pure deep black space (#02040a) by 35 km
+  private readonly dayTop = new THREE.Color(0x2a4b73);
+  private readonly dayMid = new THREE.Color(0x557ba4);
+  private readonly dayHorizon = new THREE.Color(0x94afc7);
+  private readonly dayBottom = new THREE.Color(0x16334f);
 
-  private readonly stratTop = new THREE.Color(0x070f21);
-  private readonly stratMid = new THREE.Color(0x162b4d);
-  private readonly stratHorizon = new THREE.Color(0x4c6684);
-  private readonly stratBottom = new THREE.Color(0x0a1c36);
+  private readonly stratTop = new THREE.Color(0x050b18);
+  private readonly stratMid = new THREE.Color(0x0c1b34);
+  private readonly stratHorizon = new THREE.Color(0x1f3654);
+  private readonly stratBottom = new THREE.Color(0x050e1c);
 
-  private readonly spaceTop = new THREE.Color(0x02040a);
-  private readonly spaceMid = new THREE.Color(0x03060f);
-  private readonly spaceHorizon = new THREE.Color(0x040812);
-  private readonly spaceBottom = new THREE.Color(0x02050c);
-
-  private readonly sunDayColor = new THREE.Color(0xffe8c6);
-  private readonly sunSpaceColor = new THREE.Color(0xfffaf2);
+  private readonly spaceBlack = new THREE.Color(0x02040a);
 
   private landingCoastBlend = 0;
+  private landingSurface: 'water' | 'land' = 'water';
 
   constructor() {
     // =========================================================================
-    // PASS 1: PLANETARY SCENE (1 unit = 1 km, True-Scale 6,371 km Earth)
+    // PASS 1: PLANETARY SCENE (1 unit = 1 km, R = 1,150 km Smooth Curved Earth)
     // =========================================================================
 
-    // 1A. Dedicated planetary lighting matching golden-hour direction (110, 42, 48)
-    this.planetSunLight = new THREE.DirectionalLight(0xffe8c6, 3.0);
-    this.planetSunLight.position.set(110, 42, 48);
+    // 1A. Balanced, crisp, glare-free high daylight over Western Pacific / East Asia
+    this.planetSunLight = new THREE.DirectionalLight(0xfff6ea, 1.85);
+    this.planetSunLight.position.set(90, 95, 45);
     this.planetScene.add(this.planetSunLight);
 
-    this.planetHemiLight = new THREE.HemisphereLight(0x7ea6d6, 0x0b1629, 0.34);
-    this.planetScene.add(this.planetHemiLight);
-
-    const planetAmbient = new THREE.AmbientLight(0x1a2840, 0.16);
+    const planetAmbient = new THREE.AmbientLight(0x88a2c0, 0.48);
     this.planetScene.add(planetAmbient);
 
-    // 1B. Sky-to-space atmosphere dome (radius 85,000 km in planetScene)
+    // 1B. Clean, glare-free sky-to-space atmosphere dome (radius 85,000 km in planetScene)
+    // Transitions cleanly to pure deep black space (#02040a) by 35 km with zero sun glare bands.
     this.skyUniforms = {
       uTopColor: { value: this.dayTop.clone() },
       uMidColor: { value: this.dayMid.clone() },
       uHorizonColor: { value: this.dayHorizon.clone() },
       uBottomColor: { value: this.dayBottom.clone() },
-      uSunDir: { value: SUN_DIRECTION.clone() },
-      uSpaceFactor: { value: 0 },
     };
 
     const skyMat = new THREE.ShaderMaterial({
@@ -483,8 +585,6 @@ export class SpaceEnvironment {
         uniform vec3 uMidColor;
         uniform vec3 uHorizonColor;
         uniform vec3 uBottomColor;
-        uniform vec3 uSunDir;
-        uniform float uSpaceFactor;
         varying vec3 vWorldDir;
 
         void main() {
@@ -492,22 +592,14 @@ export class SpaceEnvironment {
           float h = dir.y;
           vec3 col;
           if (h >= 0.0) {
-            float t1 = smoothstep(0.0, 0.24, h);
-            float t2 = pow(clamp((h - 0.10) / 0.90, 0.0, 1.0), 0.68);
+            float t1 = smoothstep(0.0, 0.26, h);
+            float t2 = pow(clamp((h - 0.08) / 0.92, 0.0, 1.0), 0.72);
             col = mix(uHorizonColor, uMidColor, t1);
             col = mix(col, uTopColor, t2);
           } else {
-            float t = pow(clamp(-h, 0.0, 1.0), 0.52);
-            col = mix(uHorizonColor * 0.84, uBottomColor, t);
+            float t = pow(clamp(-h, 0.0, 1.0), 0.50);
+            col = mix(uHorizonColor * 0.86, uBottomColor, t);
           }
-
-          float sunDot = max(dot(dir, normalize(uSunDir)), 0.0);
-          float horizonBand = exp(-abs(h) * 6.0) * (1.0 - uSpaceFactor);
-          float mieHaze = pow(sunDot, 4.0) * 0.26 * (1.0 - uSpaceFactor * 0.82) + pow(sunDot, 2.0) * horizonBand * 0.22;
-          float sunHalo = pow(sunDot, 28.0) * 0.34 * (1.0 - uSpaceFactor * 0.52);
-          float sunCore = pow(sunDot, 520.0) * 1.15;
-          col += vec3(1.0, 0.84, 0.62) * (mieHaze + sunHalo + sunCore);
-
           gl_FragColor = vec4(col, 1.0);
         }
       `,
@@ -516,7 +608,7 @@ export class SpaceEnvironment {
     this.skyMesh = new THREE.Mesh(new THREE.SphereGeometry(85_000, 32, 20), skyMat);
     this.planetScene.add(this.skyMesh);
 
-    // 1C. Crisp twinkling starfield (radius 70,000 km in planetScene, fades in above 14 km)
+    // 1C. Crisp twinkling starfield (radius 70,000 km in planetScene, fades in 12 km -> 34 km)
     const starCount = 2000;
     const starPositions = new Float32Array(starCount * 3);
     const starColors = new Float32Array(starCount * 3);
@@ -561,89 +653,47 @@ export class SpaceEnvironment {
     this.starPoints = new THREE.Points(starGeo, this.starMat);
     this.planetScene.add(this.starPoints);
 
-    // 1D. True-Scale 6,371 km Satellite Earth aligned directly to Manila, Philippines
-    const earthGeo = new THREE.SphereGeometry(R_EARTH_KM, 128, 80);
+    // 1D. High-tessellation matte-satin Satellite Earth (R = 1,150 km, zero polygonal horizon corners)
+    const earthGeo = new THREE.SphereGeometry(R_PLANET_KM, 192, 128);
     const earthMat = new THREE.MeshStandardMaterial({
       map: createSatelliteEarthTexture(),
-      roughness: 0.72,
-      metalness: 0.08,
+      roughness: 0.96,
+      metalness: 0.0,
       fog: false,
     });
     this.earthSphere = new THREE.Mesh(earthGeo, earthMat);
     this.earthBodyGroup.add(this.earthSphere);
 
-    // 1E. Global Cloud Deck Sphere (radius 6,383 km = 12 km altitude)
+    // 1E. Subtle Global Cloud Wisps (very low max opacity 0.18 above 35 km so islands stay crisp)
     const cloudGeo = new THREE.SphereGeometry(R_CLOUDS_KM, 72, 48);
     this.globalCloudsMat = new THREE.MeshStandardMaterial({
       map: createGlobalCloudsTexture(),
       transparent: true,
       opacity: 0,
       depthWrite: false,
-      roughness: 0.92,
+      roughness: 0.96,
       metalness: 0.0,
       fog: false,
     });
     this.globalCloudsMesh = new THREE.Mesh(cloudGeo, this.globalCloudsMat);
+    this.globalCloudsMesh.visible = false;
     this.earthBodyGroup.add(this.globalCloudsMesh);
 
-    // Orient Earth so Manila (14.5995°N, 120.9842°E) is directly at (0, +6371, 0)
-    // with +X = East, -X = West, -Z = North, +Z = South
-    this.earthBodyGroup.quaternion.copy(
-      computeManilaAlignmentQuaternion(MANILA_LAT_DEG, MANILA_LON_DEG)
+    // Align Manila (14.5995°N, 120.9842°E) to (0, +R_PLANET_KM, 0) and yaw by -24° around +Y
+    // so world +X tracks ENE from Manila past Northern Luzon, Taiwan, Korea, and Japan.
+    const manilaAlignQuat = computeManilaAlignmentQuaternion(MANILA_LAT_DEG, MANILA_LON_DEG);
+    const azimuthYawQuat = new THREE.Quaternion().setFromAxisAngle(
+      new THREE.Vector3(0, 1, 0),
+      -ORBIT_INCLINATION_RAD
     );
+    this.earthBaseQuat.copy(azimuthYawQuat).multiply(manilaAlignQuat);
+    this.earthBaseInvQuat.copy(this.earthBaseQuat).invert();
+    this.earthBodyGroup.quaternion.copy(this.earthBaseQuat);
     this.earthOrbitPivot.add(this.earthBodyGroup);
 
-    // 1F. Subtle FrontSide Rayleigh aerial-perspective haze hugging Earth's horizon
-    this.surfaceHazeMat = new THREE.ShaderMaterial({
-      transparent: true,
-      depthWrite: false,
-      fog: false,
-      side: THREE.FrontSide,
-      blending: THREE.AdditiveBlending,
-      uniforms: {
-        uSunDir: { value: SUN_DIRECTION.clone() },
-        uIntensity: { value: 0.12 },
-      },
-      vertexShader: /* glsl */ `
-        varying vec3 vWorldNormal;
-        varying vec3 vWorldPos;
-        void main() {
-          vec4 wp = modelMatrix * vec4(position, 1.0);
-          vWorldPos = wp.xyz;
-          vWorldNormal = normalize(mat3(modelMatrix) * normal);
-          gl_Position = projectionMatrix * viewMatrix * wp;
-        }
-      `,
-      fragmentShader: /* glsl */ `
-        uniform vec3 uSunDir;
-        uniform float uIntensity;
-        varying vec3 vWorldNormal;
-        varying vec3 vWorldPos;
-        void main() {
-          vec3 N = normalize(vWorldNormal);
-          vec3 V = normalize(cameraPosition - vWorldPos);
-          float ndotv = max(dot(N, V), 0.0);
-          float fresnel = pow(1.0 - ndotv, 3.6);
-          float sunElev = dot(N, normalize(uSunDir));
-          float dayLit = smoothstep(-0.22, 0.38, sunElev);
-          float twilight = smoothstep(-0.24, 0.04, sunElev) * (1.0 - smoothstep(0.08, 0.42, sunElev));
-          vec3 rayleighBlue = vec3(0.28, 0.62, 1.0);
-          vec3 warmGold = vec3(1.0, 0.64, 0.36);
-          vec3 col = mix(rayleighBlue, warmGold, twilight * 0.45);
-          float alpha = fresnel * (0.12 + 0.88 * dayLit) * uIntensity;
-          gl_FragColor = vec4(col * alpha * 1.15, alpha);
-        }
-      `,
-    });
-    const surfaceHazeMesh = new THREE.Mesh(
-      new THREE.SphereGeometry(R_SURFACE_HAZE_KM, 56, 36),
-      this.surfaceHazeMat
-    );
-    this.earthOrbitPivot.add(surfaceHazeMesh);
-
-    // 1G. Rayleigh/Mie Atmospheric Scattering Halo Shell (radius 6,485 km, BackSide Additive)
-    // Peaks cleanly along Earth's 6,371 km geometric horizon and feathers to 0 at vacuum edge.
-    this.atmoHaloMat = new THREE.ShaderMaterial({
+    // 1F. Single ultra-clean thin blue atmospheric limb (R = 1.022 * R_PLANET_KM, ~25 km thick)
+    // Shown ONLY once the camera is strictly outside the rim shell so you never sit inside it.
+    this.atmoRimMat = new THREE.ShaderMaterial({
       transparent: true,
       depthWrite: false,
       fog: false,
@@ -651,8 +701,8 @@ export class SpaceEnvironment {
       blending: THREE.AdditiveBlending,
       uniforms: {
         uSunDir: { value: SUN_DIRECTION.clone() },
-        uOpacity: { value: 0.25 },
-        uSpaceFactor: { value: 0.0 },
+        uOpacity: { value: 0.0 },
+        uHorizonMu: { value: ATMO_RIM_HORIZON_MU },
       },
       vertexShader: /* glsl */ `
         varying vec3 vWorldNormal;
@@ -667,7 +717,7 @@ export class SpaceEnvironment {
       fragmentShader: /* glsl */ `
         uniform vec3 uSunDir;
         uniform float uOpacity;
-        uniform float uSpaceFactor;
+        uniform float uHorizonMu;
         varying vec3 vWorldNormal;
         varying vec3 vWorldPos;
 
@@ -676,46 +726,38 @@ export class SpaceEnvironment {
           vec3 V = normalize(cameraPosition - vWorldPos);
           vec3 L = normalize(uSunDir);
 
-          // On BackSide of 6485 km shell:
-          // mu = 0 at vacuum outer limb, ~0.187 tangent to 6371 km Earth horizon, 1.0 straight overhead.
+          // On BackSide of thin 1.022*R rim (viewed strictly from outside):
+          // mu = 0 at outer vacuum edge -> uHorizonMu (~0.2064) tangent to Earth's curved limb.
           float mu = max(0.0, -dot(N, V));
-          float outerFeather = smoothstep(0.0, 0.165, mu);
-          float zenithFade = exp(-max(0.0, mu - 0.185) * 6.5);
-          float limb = pow(outerFeather, 2.3) * zenithFade;
+          float rim = clamp(mu / uHorizonMu, 0.0, 1.0);
+          float glow = pow(rim, 3.0) * smoothstep(0.0, 0.12, rim);
 
           float sunElev = dot(N, L);
-          float daySide = smoothstep(-0.32, 0.35, sunElev);
-          float terminatorWarmth = smoothstep(-0.26, 0.06, sunElev) * (1.0 - smoothstep(0.10, 0.48, sunElev));
-          float mieForward = pow(max(0.0, dot(-V, L)), 6.0) * smoothstep(-0.28, 0.28, sunElev);
+          float dayLit = 0.24 + 0.76 * smoothstep(-0.28, 0.32, sunElev);
 
-          vec3 rayleighDay = mix(vec3(0.45, 0.72, 0.96), vec3(0.24, 0.62, 1.0), uSpaceFactor);
-          vec3 mieGold = vec3(1.0, 0.66, 0.36);
-          vec3 nightAirglow = vec3(0.06, 0.16, 0.34);
-
-          vec3 litCol = mix(rayleighDay, mieGold, clamp(terminatorWarmth * 0.55 + mieForward * 0.65, 0.0, 0.85));
-          vec3 finalCol = mix(nightAirglow, litCol, daySide);
-
-          float alpha = limb * uOpacity * (0.14 + 0.86 * daySide + mieForward * 0.45);
-          gl_FragColor = vec4(finalCol * alpha * 1.45, alpha);
+          vec3 atmoBlue = vec3(0.32, 0.64, 0.98);
+          float alpha = glow * uOpacity * dayLit;
+          gl_FragColor = vec4(atmoBlue * alpha, alpha);
         }
       `,
     });
-    const atmoHaloMesh = new THREE.Mesh(
-      new THREE.SphereGeometry(R_ATMO_HALO_KM, 64, 40),
-      this.atmoHaloMat
+    this.atmoRimMesh = new THREE.Mesh(
+      new THREE.SphereGeometry(R_ATMO_RIM_KM, 96, 64),
+      this.atmoRimMat
     );
-    this.earthOrbitPivot.add(atmoHaloMesh);
+    this.atmoRimMesh.visible = false;
+    this.earthOrbitPivot.add(this.atmoRimMesh);
 
-    this.earthOrbitPivot.position.set(0, -R_EARTH_KM - 0.004, 0);
+    this.earthOrbitPivot.position.set(0, -R_PLANET_KM - 0.003, 0);
     this.planetScene.add(this.earthOrbitPivot);
 
     // =========================================================================
-    // PASS 2: LOCAL 1:1 METER MANILA BAY SPACEPORT SCENE (`this.root`)
+    // PASS 2: LOCAL 1:1 METER MANILA BAY SPACEPORT & LANDING TERRAIN (`this.root`)
     // =========================================================================
 
-    // 2A. Curved 16 km Near-Coast Animated Ocean (hugs exact 6,371 km Earth curvature)
+    // 2A. Calm, glare-free marine navy-slate coastal ocean (24 km radially feathered)
     this.coastalOceanTex = createOceanWaveTexture();
-    const oceanGeo = new THREE.PlaneGeometry(16_000, 16_000, 36, 36);
+    const oceanGeo = new THREE.PlaneGeometry(24_000, 24_000, 36, 36);
     oceanGeo.rotateX(-Math.PI / 2);
     const oPos = oceanGeo.attributes.position;
     for (let i = 0; i < oPos.count; i++) {
@@ -729,9 +771,9 @@ export class SpaceEnvironment {
     this.coastalOceanMat = new THREE.MeshStandardMaterial({
       map: this.coastalOceanTex,
       alphaMap: createRadialFeatherAlphaTexture(),
-      color: 0x7ba0b8,
-      roughness: 0.28,
-      metalness: 0.3,
+      color: 0x173f5e,
+      roughness: 0.62,
+      metalness: 0.08,
       transparent: true,
       opacity: 0.96,
       depthWrite: true,
@@ -749,9 +791,43 @@ export class SpaceEnvironment {
     this.launchSiteGroup.add(this.archipelagoGroup);
     this.root.add(this.launchSiteGroup);
 
-    // 2C. Local Golden-Hour Troposphere Cloud Sprites (1.4 km -> 11 km)
+    // 2C. Sunlit Coastal Island Landing Plateau (for land touchdown mode)
+    this.buildLandingLandTerrain(scrubTex);
+    this.landingLandGroup.visible = false;
+    this.root.add(this.landingLandGroup);
+
+    // 2D. Local Troposphere Cloud Sprites (1.2 km -> 9.5 km)
     this.buildLocalClouds();
     this.root.add(this.cloudGroup);
+  }
+
+  /**
+   * Selects whether the descent & touchdown environment presents open ocean ('water')
+   * or a sunlit coastal island landing plateau ('land').
+   */
+  public setLandingSurface(surface: 'water' | 'land'): void {
+    this.landingSurface = surface;
+  }
+
+  /**
+   * Computes the exact geographic (lat, lon) directly beneath the spacecraft at `downrangeMeters`
+   * using the identical orbital rotation applied to the Earth globe, and queries `isLandAt(lat, lon)`.
+   */
+  public isLandBeneath(downrangeMeters: number): boolean {
+    const orbitAngle = downrangeMeters / R_EARTH_ORBIT_M;
+    // Inverse of earthOrbitPivot.rotation.z (+orbitAngle) applied to world up (0, 1, 0):
+    // R_z(-orbitAngle) * (0, 1, 0) = (+sin(orbitAngle), +cos(orbitAngle), 0)
+    this.tmpSubPoint.set(Math.sin(orbitAngle), Math.cos(orbitAngle), 0);
+    // Transform into unrotated SphereGeometry local coordinates via inverse base alignment
+    this.tmpSubPoint.applyQuaternion(this.earthBaseInvQuat).normalize();
+
+    const latDeg = THREE.MathUtils.radToDeg(
+      Math.asin(THREE.MathUtils.clamp(this.tmpSubPoint.y, -1, 1))
+    );
+    const lonDeg = THREE.MathUtils.radToDeg(
+      Math.atan2(-this.tmpSubPoint.z, this.tmpSubPoint.x)
+    );
+    return isLandAt(latDeg, lonDeg);
   }
 
   /**
@@ -767,8 +843,8 @@ export class SpaceEnvironment {
     planetCamera.quaternion.copy(mainCamera.quaternion);
     planetCamera.fov = mainCamera.fov;
     planetCamera.aspect = mainCamera.aspect;
-    planetCamera.near = 0.05;
-    planetCamera.far = 120_000;
+    planetCamera.near = 0.02;
+    planetCamera.far = 160_000;
     planetCamera.position.set(
       mainCamera.position.x / 1000,
       mainCamera.position.y / 1000,
@@ -778,44 +854,184 @@ export class SpaceEnvironment {
   }
 
   private trueEarthDropMeters(x: number, z: number): number {
-    return (x * x + z * z) / (2 * R_EARTH_M);
+    return (x * x + z * z) / (2 * R_EARTH_ORBIT_M);
+  }
+
+  private registerFadeMaterial(mat: THREE.MeshStandardMaterial): THREE.MeshStandardMaterial {
+    this.localFadeMaterials.push({
+      mat,
+      baseOpacity: mat.opacity,
+      baseTransparent: mat.transparent,
+      baseDepthWrite: mat.depthWrite,
+    });
+    return mat;
+  }
+
+  private applyLocalTerrainFade(visFactor: number): void {
+    const mode: 'solid' | 'fading' = visFactor >= 0.995 ? 'solid' : 'fading';
+    const modeChanged = mode !== this.lastTerrainFadeMode;
+    this.lastTerrainFadeMode = mode;
+
+    for (const entry of this.localFadeMaterials) {
+      if (mode === 'solid') {
+        if (modeChanged && entry.mat.transparent !== entry.baseTransparent) {
+          entry.mat.transparent = entry.baseTransparent;
+          entry.mat.needsUpdate = true;
+        }
+        entry.mat.depthWrite = entry.baseDepthWrite;
+        entry.mat.opacity = entry.baseOpacity;
+      } else {
+        if (modeChanged && !entry.mat.transparent) {
+          entry.mat.transparent = true;
+          entry.mat.needsUpdate = true;
+        }
+        entry.mat.depthWrite = false;
+        entry.mat.opacity = entry.baseOpacity * visFactor;
+      }
+    }
+  }
+
+  private buildLandingLandTerrain(scrubTex: THREE.CanvasTexture): void {
+    const shoalMat = this.registerFadeMaterial(
+      new THREE.MeshStandardMaterial({
+        color: 0x2c5c70,
+        roughness: 0.58,
+        metalness: 0.06,
+        transparent: true,
+        opacity: 0.42,
+      })
+    );
+    const plateauMat = this.registerFadeMaterial(
+      new THREE.MeshStandardMaterial({
+        map: scrubTex,
+        vertexColors: true,
+        roughness: 0.95,
+        metalness: 0.0,
+      })
+    );
+    const clearingMat = this.registerFadeMaterial(
+      new THREE.MeshStandardMaterial({
+        color: 0xb09f80,
+        roughness: 0.96,
+        metalness: 0.0,
+      })
+    );
+    const bushMat = this.registerFadeMaterial(
+      new THREE.MeshStandardMaterial({
+        color: 0x425033,
+        roughness: 0.96,
+        metalness: 0.0,
+      })
+    );
+    const boulderMat = this.registerFadeMaterial(
+      new THREE.MeshStandardMaterial({
+        color: 0x6b675e,
+        roughness: 0.94,
+        metalness: 0.02,
+      })
+    );
+
+    // Subtle shallow coastal shoal apron beneath the sandy shoreline
+    const shoal = new THREE.Mesh(new THREE.CylinderGeometry(188, 236, 0.45, 36), shoalMat);
+    shoal.position.set(0, -3.45, 0);
+    this.landingLandGroup.add(shoal);
+
+    // Sculpted ~180 m coastal island plateau with flat central clearing and muted olive hills
+    const plateau = createLandingPlateauMesh(plateauMat);
+    this.landingLandGroup.add(plateau);
+
+    // Flat compacted sandy-dirt touchdown clearing disk directly under (0, 0, 0)
+    const clearingGeo = new THREE.CircleGeometry(21, 32);
+    clearingGeo.rotateX(-Math.PI / 2);
+    const clearing = new THREE.Mesh(clearingGeo, clearingMat);
+    clearing.position.set(0, -0.025, 0);
+    clearing.receiveShadow = true;
+    this.landingLandGroup.add(clearing);
+
+    // Grounded coastal scrub bushes around the outer meadow (strictly outside r > 36 m)
+    for (let i = 0; i < 18; i++) {
+      const a = (i / 18) * Math.PI * 2 + seeded(i * 13 + 3) * 0.25;
+      const dist = 38 + seeded(i * 13 + 5) * 44;
+      const bush = new THREE.Mesh(
+        new THREE.DodecahedronGeometry(1.5 + seeded(i * 13 + 7) * 1.1, 1),
+        bushMat
+      );
+      bush.position.set(Math.cos(a) * dist, 0.45 + seeded(i * 13 + 9) * 0.8, Math.sin(a) * dist);
+      bush.scale.set(2.1, 0.55, 1.6);
+      bush.rotation.y = seeded(i * 13 + 11) * Math.PI;
+      bush.receiveShadow = true;
+      this.landingLandGroup.add(bush);
+    }
+
+    // Scattered weathered coastal boulders near the perimeter hills
+    for (let i = 0; i < 10; i++) {
+      const a = (i / 10) * Math.PI * 2 + 0.35 + seeded(i * 19) * 0.3;
+      const dist = 52 + seeded(i * 19 + 2) * 42;
+      const rock = new THREE.Mesh(
+        new THREE.DodecahedronGeometry(1.3 + seeded(i * 19 + 4) * 1.2, 0),
+        boulderMat
+      );
+      rock.position.set(Math.cos(a) * dist, 0.65, Math.sin(a) * dist);
+      rock.scale.set(1.5, 0.75, 1.2);
+      rock.rotation.set(seeded(i * 3) * 0.4, seeded(i * 7) * Math.PI, seeded(i * 5) * 0.3);
+      rock.receiveShadow = true;
+      this.landingLandGroup.add(rock);
+    }
   }
 
   private buildLaunchpadIsland(scrubTex: THREE.CanvasTexture): void {
     const concreteTex = createWeatheredConcreteTexture();
 
-    const sandMat = new THREE.MeshStandardMaterial({ color: 0xbba889, roughness: 0.94, metalness: 0.0 });
-    const scrubMat = new THREE.MeshStandardMaterial({ map: scrubTex, roughness: 0.94, metalness: 0.0 });
-    const concreteMat = new THREE.MeshStandardMaterial({ map: concreteTex, roughness: 0.88, metalness: 0.05 });
-    const darkConcreteMat = new THREE.MeshStandardMaterial({ color: 0x343330, roughness: 0.92, metalness: 0.08 });
-    const shoalMat = new THREE.MeshStandardMaterial({
-      color: 0x3c7682,
-      roughness: 0.38,
-      metalness: 0.14,
-      transparent: true,
-      opacity: 0.52,
-    });
+    const sandMat = this.registerFadeMaterial(
+      new THREE.MeshStandardMaterial({ color: 0xbba889, roughness: 0.94, metalness: 0.0 })
+    );
+    const scrubMat = this.registerFadeMaterial(
+      new THREE.MeshStandardMaterial({ map: scrubTex, roughness: 0.94, metalness: 0.0 })
+    );
+    const concreteMat = this.registerFadeMaterial(
+      new THREE.MeshStandardMaterial({ map: concreteTex, roughness: 0.88, metalness: 0.05 })
+    );
+    const darkConcreteMat = this.registerFadeMaterial(
+      new THREE.MeshStandardMaterial({ color: 0x343330, roughness: 0.92, metalness: 0.08 })
+    );
+    const shoalMat = this.registerFadeMaterial(
+      new THREE.MeshStandardMaterial({
+        color: 0x326576,
+        roughness: 0.56,
+        metalness: 0.08,
+        transparent: true,
+        opacity: 0.46,
+      })
+    );
 
-    const gunmetalSteelMat = new THREE.MeshStandardMaterial({
-      color: 0x3f444c,
-      roughness: 0.44,
-      metalness: 0.76,
-    });
-    const weatheredSteelMat = new THREE.MeshStandardMaterial({
-      color: 0x5c626a,
-      roughness: 0.48,
-      metalness: 0.68,
-    });
-    const pipeSteelMat = new THREE.MeshStandardMaterial({
-      color: 0x8d9298,
-      roughness: 0.36,
-      metalness: 0.82,
-    });
-    const industrialOchreMat = new THREE.MeshStandardMaterial({
-      color: 0xa6822b,
-      roughness: 0.56,
-      metalness: 0.28,
-    });
+    const gunmetalSteelMat = this.registerFadeMaterial(
+      new THREE.MeshStandardMaterial({
+        color: 0x3f444c,
+        roughness: 0.48,
+        metalness: 0.72,
+      })
+    );
+    const weatheredSteelMat = this.registerFadeMaterial(
+      new THREE.MeshStandardMaterial({
+        color: 0x5c626a,
+        roughness: 0.52,
+        metalness: 0.64,
+      })
+    );
+    const pipeSteelMat = this.registerFadeMaterial(
+      new THREE.MeshStandardMaterial({
+        color: 0x8d9298,
+        roughness: 0.42,
+        metalness: 0.76,
+      })
+    );
+    const industrialOchreMat = this.registerFadeMaterial(
+      new THREE.MeshStandardMaterial({
+        color: 0xa6822b,
+        roughness: 0.58,
+        metalness: 0.24,
+      })
+    );
 
     // Shallow Manila Bay shoal shelf around offshore launch island
     const shoal = new THREE.Mesh(new THREE.CylinderGeometry(124, 174, 0.5, 36), shoalMat);
@@ -1016,7 +1232,9 @@ export class SpaceEnvironment {
     this.islandGroup.add(this.lowerUmbilicalPivot);
 
     // Low organic coastal scrub mounds along the beach perimeter
-    const bushMat = new THREE.MeshStandardMaterial({ color: 0x3b462e, roughness: 0.96, metalness: 0.0 });
+    const bushMat = this.registerFadeMaterial(
+      new THREE.MeshStandardMaterial({ color: 0x3b462e, roughness: 0.96, metalness: 0.0 })
+    );
     for (let i = 0; i < 20; i++) {
       const a = (i / 20) * Math.PI * 2 + seeded(i) * 0.22;
       const dist = 40 + seeded(i * 3 + 1) * 23;
@@ -1039,22 +1257,32 @@ export class SpaceEnvironment {
    * - Distant Luzon / Sierra Madre coastal hills (E / NE)
    */
   private buildManilaBayArchipelago(scrubTex: THREE.CanvasTexture): void {
-    const islandTerrainMat = new THREE.MeshStandardMaterial({
-      map: scrubTex,
-      vertexColors: true,
-      roughness: 0.94,
-      metalness: 0.0,
-    });
-    const shoalMat = new THREE.MeshStandardMaterial({
-      color: 0x3b727e,
-      roughness: 0.42,
-      metalness: 0.14,
-      transparent: true,
-      opacity: 0.44,
-    });
-    const rockMat = new THREE.MeshStandardMaterial({ color: 0x5c5a54, roughness: 0.92, metalness: 0.04 });
-    const domeMat = new THREE.MeshStandardMaterial({ color: 0xd8d5ce, roughness: 0.45, metalness: 0.15 });
-    const hangarMat = new THREE.MeshStandardMaterial({ color: 0x6c7178, roughness: 0.6, metalness: 0.35 });
+    const islandTerrainMat = this.registerFadeMaterial(
+      new THREE.MeshStandardMaterial({
+        map: scrubTex,
+        vertexColors: true,
+        roughness: 0.95,
+        metalness: 0.0,
+      })
+    );
+    const shoalMat = this.registerFadeMaterial(
+      new THREE.MeshStandardMaterial({
+        color: 0x306375,
+        roughness: 0.56,
+        metalness: 0.08,
+        transparent: true,
+        opacity: 0.42,
+      })
+    );
+    const rockMat = this.registerFadeMaterial(
+      new THREE.MeshStandardMaterial({ color: 0x5c5a54, roughness: 0.92, metalness: 0.04 })
+    );
+    const domeMat = this.registerFadeMaterial(
+      new THREE.MeshStandardMaterial({ color: 0xd8d5ce, roughness: 0.52, metalness: 0.12 })
+    );
+    const hangarMat = this.registerFadeMaterial(
+      new THREE.MeshStandardMaterial({ color: 0x6c7178, roughness: 0.64, metalness: 0.28 })
+    );
 
     interface CoastalLandmark extends SculptedIslandOptions {
       x: number;
@@ -1218,23 +1446,23 @@ export class SpaceEnvironment {
     const cloudTex = createSoftCloudTexture();
     this.localCloudMat = new THREE.SpriteMaterial({
       map: cloudTex,
-      color: 0xf7e9d4,
+      color: 0xf4f6f8,
       transparent: true,
-      opacity: 0.68,
+      opacity: 0.56,
       depthWrite: false,
     });
 
-    // Sunlit golden-hour troposphere cloud sprites from 1.4 km to 11 km altitude
-    const count = 46;
+    // Soft daylight troposphere cloud sprites from 1.2 km to 9.2 km altitude
+    const count = 42;
     for (let i = 0; i < count; i++) {
       const sprite = new THREE.Sprite(this.localCloudMat);
       const angle = (i / count) * Math.PI * 2 + seeded(i * 7) * 0.48;
-      const radius = 320 + (i % 7) * 460;
+      const radius = 340 + (i % 7) * 460;
       const baseX = Math.cos(angle) * radius;
       const baseZ = Math.sin(angle) * radius;
-      const baseY = 1_400 + (i / (count - 1)) * 9_600;
-      const scaleW = 260 + (i % 5) * 150;
-      const scaleH = scaleW * 0.35;
+      const baseY = 1_200 + (i / (count - 1)) * 8_000;
+      const scaleW = 240 + (i % 5) * 140;
+      const scaleH = scaleW * 0.34;
       sprite.scale.set(scaleW, scaleH, 1);
       sprite.position.set(baseX, baseY, baseZ);
 
@@ -1257,121 +1485,123 @@ export class SpaceEnvironment {
     umbilicalOpenProgress: number,
     timeSec: number
   ): void {
-    const altitudeKm = altitudeMeters / 1000;
+    const altKm = altitudeMeters / 1000;
 
     // 1. Retracting umbilical arms on launch tower
     const smoothOpen = umbilicalOpenProgress * umbilicalOpenProgress * (3 - 2 * umbilicalOpenProgress);
     this.umbilicalArmPivot.rotation.y = smoothOpen * 1.32;
     this.lowerUmbilicalPivot.rotation.y = smoothOpen * 1.25;
 
-    // 2. Smooth Golden-Hour Manila Bay -> Deep Cobalt Stratosphere -> Black Starry Space sky dome
-    const tStrat = THREE.MathUtils.clamp(altitudeMeters / 36_000, 0, 1);
-    const tSpace = THREE.MathUtils.clamp((altitudeMeters - 26_000) / 58_000, 0, 1);
+    // 2. Calm coastal sky -> deep stratosphere -> pure black space (#02040a) by 35 km
+    const tStrat = smoothstep(0, 18_000, altitudeMeters);
+    const tSpace = smoothstep(14_000, 35_000, altitudeMeters);
 
     this.skyUniforms.uTopColor.value
       .copy(this.dayTop)
       .lerp(this.stratTop, tStrat)
-      .lerp(this.spaceTop, tSpace);
+      .lerp(this.spaceBlack, tSpace);
     this.skyUniforms.uMidColor.value
       .copy(this.dayMid)
       .lerp(this.stratMid, tStrat)
-      .lerp(this.spaceMid, tSpace);
+      .lerp(this.spaceBlack, tSpace);
     this.skyUniforms.uHorizonColor.value
       .copy(this.dayHorizon)
       .lerp(this.stratHorizon, tStrat)
-      .lerp(this.spaceHorizon, tSpace);
+      .lerp(this.spaceBlack, tSpace);
     this.skyUniforms.uBottomColor.value
       .copy(this.dayBottom)
       .lerp(this.stratBottom, tStrat)
-      .lerp(this.spaceBottom, tSpace);
-    this.skyUniforms.uSpaceFactor.value = tSpace;
+      .lerp(this.spaceBlack, tSpace);
 
-    // Subtle shift of planetary sunlight from warm golden-hour -> crisp orbital sunlight
-    this.planetSunLight.color.copy(this.sunDayColor).lerp(this.sunSpaceColor, tSpace);
-    this.planetSunLight.intensity = THREE.MathUtils.lerp(2.9, 3.35, tSpace);
-    this.planetHemiLight.intensity = THREE.MathUtils.lerp(0.42, 0.22, tSpace);
-
-    // 3. Crisp twinkling starfield fades smoothly in above 14 km
-    const starVis = THREE.MathUtils.clamp((altitudeMeters - 14_000) / 32_000, 0, 1);
-    this.starMat.opacity = starVis * (0.9 + 0.1 * Math.sin(timeSec * 2.1));
+    // 3. Crisp twinkling starfield fades smoothly in from 12 km -> 34 km
+    const starVis = smoothstep(12_000, 34_000, altitudeMeters);
+    this.starMat.opacity = starVis * (0.92 + 0.08 * Math.sin(timeSec * 2.1));
     this.starPoints.visible = starVis > 0.01;
     this.starPoints.rotation.y = timeSec * 0.0012;
 
-    // 4. Pass 1: True-Scale 6,371 km Earth globe, global clouds & Rayleigh/Mie atmosphere
+    // 4. Pass 1: Smooth curved Earth globe (R = 1,150 km), subtle orbital clouds & thin blue rim
     const isReturning =
       phase === 'REENTRY_DESCENT' || phase === 'CHUTE_DESCENT' || phase === 'LANDED';
-    const targetCoastBlend = isReturning ? 1 : 0;
+    const targetWaterLandingBlend = isReturning && this.landingSurface === 'water' ? 1 : 0;
     if (phase === 'PAD_IDLE') {
       this.landingCoastBlend = 0;
     } else {
       this.landingCoastBlend +=
-        (targetCoastBlend - this.landingCoastBlend) * Math.min(1, dt * 2.2);
+        (targetWaterLandingBlend - this.landingCoastBlend) * Math.min(1, dt * 2.4);
     }
 
     const waterOffsetMeters = THREE.MathUtils.lerp(-3.0, -0.35, this.landingCoastBlend);
 
-    // Earth center sits directly at (0, -R_EARTH_KM - altitudeKm, 0) in Pass 1 (1 unit = 1 km)
-    this.earthOrbitPivot.position.set(
-      0,
-      -R_EARTH_KM - altitudeKm + waterOffsetMeters / 1000 - 0.002,
-      0
-    );
+    // Smooth visual altitude mapping so Philippines, Taiwan, Korea, and Japan sweep cleanly
+    // into view across a smooth curved globe from 30 km through 220 km orbit.
+    const planetAltKm = altKm < 8 ? altKm : 8 + (altKm - 8) * 1.45;
+    this.earthOrbitPivot.position.set(0, -R_PLANET_KM - planetAltKm - 0.003, 0);
 
-    // Rotate Earth around +Z by +downrangeMeters / R_EARTH_M so as the rocket flies
-    // eastward (+X), Manila & the Philippines visibly glide westward underneath!
-    this.earthOrbitPivot.rotation.z = downrangeMeters / R_EARTH_M;
+    // True great-circle orbital progression around Earth's globe (synced with isLandBeneath)
+    this.earthOrbitPivot.rotation.z = downrangeMeters / R_EARTH_ORBIT_M;
 
-    // Subtle global cloud rotation around Earth's polar axis; fades smoothly in above 8 km -> 22 km
-    this.globalCloudsMesh.rotation.y = timeSec * 0.00018;
-    const globalCloudAlpha = smoothstep(8_000, 22_000, altitudeMeters);
-    this.globalCloudsMat.opacity = globalCloudAlpha * 0.84;
+    // Very subtle orbital cloud wisps (max 0.18 above 35 km so islands stay razor-clear)
+    this.globalCloudsMesh.rotation.y = timeSec * 0.00016;
+    const globalCloudAlpha = smoothstep(35_000, 85_000, altitudeMeters);
+    this.globalCloudsMat.opacity = globalCloudAlpha * 0.18;
     this.globalCloudsMesh.visible = globalCloudAlpha > 0.01;
 
-    // Atmospheric Rayleigh/Mie limb scattering intensifies smoothly from ground -> LEO
-    const haloBlend = smoothstep(8_000, 72_000, altitudeMeters);
-    this.atmoHaloMat.uniforms.uOpacity.value = THREE.MathUtils.lerp(0.18, 1.05, haloBlend);
-    this.atmoHaloMat.uniforms.uSpaceFactor.value = tSpace;
-    this.surfaceHazeMat.uniforms.uIntensity.value = THREE.MathUtils.lerp(0.08, 0.72, haloBlend);
+    // Single whisper-thin blue atmospheric limb strictly outside the rim shell (zero sky bands!)
+    const strictlyOutsideRim =
+      altitudeMeters > 10_000 && planetAltKm > ATMO_RIM_THICKNESS_KM + 2.0;
+    const rimAlpha = strictlyOutsideRim ? smoothstep(22_000, 65_000, altitudeMeters) : 0;
+    this.atmoRimMesh.visible = rimAlpha > 0.005;
+    if (this.atmoRimMesh.visible) {
+      this.atmoRimMat.uniforms.uOpacity.value = rimAlpha * 0.38;
+    }
 
-    // 5. Pass 2: Local 16 km curved coastal ocean fades smoothly out between 8 km and 22 km
-    const oceanVisFactor = 1 - smoothstep(8_000, 22_000, altitudeMeters);
+    // 5. Pass 2: Calm coastal ocean fades smoothly out between 3.5 km and 11 km (zero cutoff snap)
+    const oceanVisFactor = 1 - smoothstep(3_500, 11_000, altitudeMeters);
     this.coastalOceanMesh.visible = oceanVisFactor > 0.005;
     if (this.coastalOceanMesh.visible) {
       this.coastalOceanMat.opacity = 0.96 * oceanVisFactor;
+      this.coastalOceanMat.depthWrite = oceanVisFactor > 0.85;
       this.coastalOceanMesh.position.y = waterOffsetMeters - altitudeMeters;
-      // Scroll wave UVs smoothly with both breeze and eastward downrange motion
-      const downrangeUvOffset = (downrangeMeters / 16_000) * 54;
+      const downrangeUvOffset = (downrangeMeters / 24_000) * 64;
       this.coastalOceanTex.offset.set(
-        downrangeUvOffset + timeSec * 0.012,
-        timeSec * 0.008
+        downrangeUvOffset + timeSec * 0.010,
+        timeSec * 0.006
       );
     }
 
-    // 6. Pass 2: Local Manila Bay launchpad island & surrounding Philippine landmarks
-    const localSiteVisible = altitudeMeters < 35_000;
-    if (!isReturning) {
-      // Ascent / Pad / Orbit: move pad & Manila Bay islands by (-downrangeMeters, -altitudeMeters, 0)
-      // so the rocket genuinely flies eastward away from the launchpad!
-      this.islandGroup.visible = true;
-      this.launchSiteGroup.position.set(-downrangeMeters, -altitudeMeters, 0);
-      this.launchSiteGroup.visible = localSiteVisible && Math.abs(downrangeMeters) < 65_000;
-    } else {
-      // Re-entry / Parachute / Splashdown: hide launch tower and smoothly present open
-      // coastal ocean framed by distant Philippine archipelago islands for gentle splashdown!
-      this.islandGroup.visible = false;
-      this.launchSiteGroup.position.set(260, -altitudeMeters, 140);
-      this.launchSiteGroup.visible = localSiteVisible;
+    // 6. Pass 2: Local Manila Bay spaceport & water/land touchdown terrain (fades smoothly 3.5 km -> 10.5 km)
+    const localTerrainVis = 1 - smoothstep(3_500, 10_500, altitudeMeters);
+    const localTerrainVisible = localTerrainVis > 0.005;
+    if (localTerrainVisible) {
+      this.applyLocalTerrainFade(localTerrainVis);
     }
 
-    // 7. Pass 2: Local sunlit golden-hour troposphere clouds (1.4 km -> 11 km)
-    const localCloudFade = 1 - smoothstep(11_500, 17_500, altitudeMeters);
+    if (!isReturning) {
+      this.islandGroup.visible = true;
+      this.landingLandGroup.visible = false;
+      this.launchSiteGroup.position.set(-downrangeMeters, -altitudeMeters, 0);
+      this.launchSiteGroup.visible = localTerrainVisible && Math.abs(downrangeMeters) < 45_000;
+    } else {
+      this.islandGroup.visible = false;
+      this.launchSiteGroup.position.set(220, -altitudeMeters, 80);
+      this.launchSiteGroup.visible = localTerrainVisible;
+
+      if (this.landingSurface === 'land') {
+        this.landingLandGroup.position.set(0, -altitudeMeters, 0);
+        this.landingLandGroup.visible = localTerrainVisible;
+      } else {
+        this.landingLandGroup.visible = false;
+      }
+    }
+
+    // 7. Pass 2: Local troposphere clouds (1.2 km -> 9.2 km), fading smoothly out by 13 km
+    const localCloudFade = 1 - smoothstep(8_000, 13_000, altitudeMeters);
     this.cloudGroup.visible = localCloudFade > 0.01;
     if (this.cloudGroup.visible) {
-      this.localCloudMat.opacity = 0.68 * localCloudFade;
+      this.localCloudMat.opacity = 0.56 * localCloudFade;
       const wrapSpan = 6_400;
       const halfSpan = wrapSpan * 0.5;
       for (const item of this.cloudItems) {
-        // Wrap cloud X cleanly around rocket so ascent AND re-entry pass through rich clouds
         const rawX = item.baseX - downrangeMeters - timeSec * item.driftSpeed;
         const wrappedX = ((((rawX + halfSpan) % wrapSpan) + wrapSpan) % wrapSpan) - halfSpan;
         item.sprite.position.set(wrappedX, item.baseY - altitudeMeters, item.baseZ);
