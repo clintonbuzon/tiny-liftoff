@@ -19,11 +19,13 @@ export interface FlightEvent {
     | 'ENGINE_IGNITION'
     | 'LIFTOFF'
     | 'STAGE1_SEPARATED'
+    | 'STAGE2_IGNITER_FLASH'
     | 'STAGE2_IGNITION'
     | 'STAGE2_SEPARATED'
     | 'ORBIT_REACHED'
     | 'RETRO_BURN'
     | 'CHUTES_DEPLOYED'
+    | 'CHUTES_DISREEFED'
     | 'SPLASHDOWN'
     | 'RESET';
   countdownNumber?: number;
@@ -36,11 +38,14 @@ export interface FlightSnapshot {
   countdownDisplay: number | null; // 3, 2, 1, or 0 ("LIFTOFF")
   stage1FuelRatio: number; // 1 -> 0
   stage2FuelRatio: number; // 1 -> 0
-  stage2CoastRemaining: number; // brief safe clearance coast after Stage 1 sep
+  stage2CoastRemaining: number; // slow 3.8s clearance coast + ignition spool after Stage 1 sep
+  stage2CoastProgress: number; // 0..1 across the 3.8s Stage 1 -> Stage 2 staging sequence
+  stage2IgniterActive: boolean; // true during 2.45s..3.15s emerald-gold TEA-TEB igniter burst
   throttle: number; // 0..1 active main engine throttle
   retroBurstActive: boolean;
   reentryHeat: number; // 0..1 glowing plasma intensity
-  chuteDeployProgress: number; // 0..1 inflation progress
+  chuteDeployProgress: number; // 0..1 multi-beat inflation progress
+  chuteReefFactor: number; // 0 = drogue/reefed bundle -> 1 = full disreefed triple-canopy bloom
   stage1Attached: boolean;
   stage2Attached: boolean;
   umbilicalOpenProgress: number; // 0 closed -> 1 swung open
@@ -54,12 +59,17 @@ export interface FlightSnapshot {
 }
 
 // Show STAGE button in final 14% fuel (~6.5s on Stage 1, ~4.9s on Stage 2)
-// and auto-stage cleanly 0.3s after burnout so fire stays consistently lit during ascent.
+// and auto-stage cleanly 0.3s after burnout so flight stays seamless for young kids.
 const STAGE_PROMPT_FUEL_THRESHOLD = 0.14;
 const AUTO_STAGE_DELAY_SEC = 0.3;
-const STAGE2_COAST_SEC = 0.9;
+const STAGE2_COAST_SEC = 3.8;
+const STAGE2_IGNITER_REMAINING_START = 1.35; // 2.45s elapsed into 3.8s staging sequence
+const STAGE2_IGNITER_REMAINING_END = 0.65; // 3.15s elapsed into 3.8s staging sequence
+const STAGE2_IGNITION_REMAINING = 0.95; // 2.85s elapsed -> smooth 0.95s spool to full thrust
 const PARACHUTE_PROMPT_ALTITUDE_M = 9_000;
 const AUTO_PARACHUTE_ALTITUDE_M = 1_100;
+const CHUTE_DISREEF_PROGRESS = 0.72;
+const CHUTE_DISREEF_ALTITUDE_M = 700;
 
 function smoothstep(edge0: number, edge1: number, x: number): number {
   const t = Math.max(0, Math.min(1, (x - edge0) / (edge1 - edge0)));
@@ -80,9 +90,13 @@ export class FlightStateMachine {
   private stage2FuelRatio = 1;
   private burnoutTimer = 0;
   private stage2CoastRemaining = 0;
+  private stage2IgniterTriggered = false;
   private stage2Ignited = false;
 
   private chuteDeployProgress = 0;
+  private chutesDisreefed = false;
+  private disreefElapsed = 0;
+  private chuteReefFactor = 0;
   private umbilicalOpenProgress = 0;
   private reentryHeat = 0;
 
@@ -163,8 +177,12 @@ export class FlightStateMachine {
     this.stage2FuelRatio = 1;
     this.burnoutTimer = 0;
     this.stage2CoastRemaining = 0;
+    this.stage2IgniterTriggered = false;
     this.stage2Ignited = false;
     this.chuteDeployProgress = 0;
+    this.chutesDisreefed = false;
+    this.disreefElapsed = 0;
+    this.chuteReefFactor = 0;
     this.umbilicalOpenProgress = 0;
     this.reentryHeat = 0;
     this.stage1Attached = true;
@@ -193,6 +211,7 @@ export class FlightStateMachine {
     this.phaseElapsed = 0;
     this.burnoutTimer = 0;
     this.stage2CoastRemaining = STAGE2_COAST_SEC;
+    this.stage2IgniterTriggered = false;
     this.stage2Ignited = false;
     this.pendingEvents.push({ type: 'STAGE1_SEPARATED' });
   }
@@ -219,6 +238,9 @@ export class FlightStateMachine {
     this.phase = 'CHUTE_DESCENT';
     this.phaseElapsed = 0;
     this.chuteDeployProgress = 0;
+    this.chutesDisreefed = false;
+    this.disreefElapsed = 0;
+    this.chuteReefFactor = 0;
     this.reentryHeat = 0;
     this.pendingEvents.push({ type: 'CHUTES_DEPLOYED' });
   }
@@ -291,13 +313,27 @@ export class FlightStateMachine {
       }
 
       case 'STAGE2_ASCENT': {
+        // 3.8s multi-beat staging choreography:
+        // 0.00s..2.45s: Pure zero-thrust coast as Stage 1 slides dramatically clear of vacuum bell
+        // 2.45s..3.15s (remaining 1.35..0.65): Emerald-gold TEA-TEB igniter flash inside bell
+        // 2.85s..3.80s (remaining 0.95..0.00): Stage 2 ignition & smooth 0->1 throttle spool-up
         if (this.stage2CoastRemaining > 0) {
           this.stage2CoastRemaining = Math.max(0, this.stage2CoastRemaining - dt);
-          if (this.stage2CoastRemaining === 0 && !this.stage2Ignited) {
+          if (
+            this.stage2CoastRemaining <= STAGE2_IGNITER_REMAINING_START &&
+            !this.stage2IgniterTriggered
+          ) {
+            this.stage2IgniterTriggered = true;
+            this.pendingEvents.push({ type: 'STAGE2_IGNITER_FLASH' });
+          }
+          if (this.stage2CoastRemaining <= STAGE2_IGNITION_REMAINING && !this.stage2Ignited) {
             this.stage2Ignited = true;
             this.pendingEvents.push({ type: 'STAGE2_IGNITION' });
           }
-        } else {
+        }
+
+        // Only burn Stage 2 propellant once ignition begins (remaining <= 0.95s)
+        if (this.stage2CoastRemaining <= STAGE2_IGNITION_REMAINING) {
           const burnDuration = this.spec.stages[1].burnSeconds;
           this.stage2FuelRatio = Math.max(0, this.stage2FuelRatio - dt / burnDuration);
           if (this.stage2FuelRatio <= 0) {
@@ -335,7 +371,25 @@ export class FlightStateMachine {
 
       case 'CHUTE_DESCENT': {
         this.reentryHeat = Math.max(0, this.reentryHeat - dt * 4.5);
-        this.chuteDeployProgress = Math.min(1, this.chuteDeployProgress + dt * 1.15);
+        // 2-stage dramatic chute deployment (~2.4s..2.8s):
+        // 0.00->0.35: nose cap pops & risers shoot straight up
+        // 0.35->0.72: reefed narrow canopies inflate & flutter dynamically
+        // 0.72->1.00 (or below 700 m): disreef wide open into full billowing domes
+        this.chuteDeployProgress = Math.min(1, this.chuteDeployProgress + dt * 0.42);
+
+        const shouldDisreef =
+          this.chuteDeployProgress >= CHUTE_DISREEF_PROGRESS ||
+          (altitudeMeters <= CHUTE_DISREEF_ALTITUDE_M && this.chuteDeployProgress >= 0.35);
+
+        if (shouldDisreef && !this.chutesDisreefed) {
+          this.chutesDisreefed = true;
+          this.pendingEvents.push({ type: 'CHUTES_DISREEFED' });
+        }
+
+        if (this.chutesDisreefed) {
+          this.disreefElapsed += dt;
+          this.chuteReefFactor = smoothstep(0, 0.72, this.disreefElapsed);
+        }
 
         if (altitudeMeters <= 0.15 && this.phaseElapsed > 0.8) {
           this.phase = 'LANDED';
@@ -347,6 +401,7 @@ export class FlightStateMachine {
 
       case 'LANDED': {
         this.chuteDeployProgress = Math.max(0, this.chuteDeployProgress - dt * 0.5);
+        this.chuteReefFactor = Math.max(0, this.chuteReefFactor - dt * 0.5);
         break;
       }
     }
@@ -355,15 +410,37 @@ export class FlightStateMachine {
   }
 
   public getSnapshot(): FlightSnapshot {
-    // Keep engine fire consistently lit throughout ignition, Stage 1 burn, and Stage 2 burn
     let throttle = 0;
     if (this.phase === 'COUNTDOWN' && this.ignitionTriggered) {
       throttle = Math.min(1, 0.25 + ((1.2 - this.countdownRemaining) / 1.0) * 0.75);
     } else if (this.phase === 'STAGE1_ASCENT') {
       throttle = 1;
     } else if (this.phase === 'STAGE2_ASCENT') {
-      throttle = this.stage2CoastRemaining <= 0 ? 1 : 0;
+      if (this.stage2CoastRemaining <= 0) {
+        throttle = 1;
+      } else if (this.stage2CoastRemaining <= STAGE2_IGNITION_REMAINING) {
+        const spoolT =
+          (STAGE2_IGNITION_REMAINING - this.stage2CoastRemaining) / STAGE2_IGNITION_REMAINING;
+        throttle = smoothstep(0, 1, spoolT);
+      } else {
+        throttle = 0;
+      }
     }
+
+    let stage2CoastProgress = 0;
+    if (this.phase === 'STAGE2_ASCENT') {
+      stage2CoastProgress = Math.max(
+        0,
+        Math.min(1, 1 - this.stage2CoastRemaining / STAGE2_COAST_SEC)
+      );
+    } else if (!this.stage1Attached) {
+      stage2CoastProgress = 1;
+    }
+
+    const stage2IgniterActive =
+      this.phase === 'STAGE2_ASCENT' &&
+      this.stage2CoastRemaining <= STAGE2_IGNITER_REMAINING_START &&
+      this.stage2CoastRemaining >= STAGE2_IGNITER_REMAINING_END;
 
     let primaryAction: PrimaryAction = null;
     let primaryActionDisabled = false;
@@ -419,10 +496,13 @@ export class FlightStateMachine {
       stage1FuelRatio: this.stage1FuelRatio,
       stage2FuelRatio: this.stage2FuelRatio,
       stage2CoastRemaining: this.stage2CoastRemaining,
+      stage2CoastProgress,
+      stage2IgniterActive,
       throttle,
       retroBurstActive,
       reentryHeat: this.reentryHeat,
       chuteDeployProgress: this.chuteDeployProgress,
+      chuteReefFactor: this.chuteReefFactor,
       stage1Attached: this.stage1Attached,
       stage2Attached: this.stage2Attached,
       umbilicalOpenProgress: this.umbilicalOpenProgress,

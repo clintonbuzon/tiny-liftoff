@@ -230,6 +230,73 @@ export class ProceduralAudio {
     src.start(now);
   }
 
+  public playStage2IgniterWhoosh(): void {
+    if (!this.ctx || !this.masterGain || this.muted) return;
+    const now = this.ctx.currentTime;
+
+    // 1. Crisp TEA-TEB hypergolic igniter crack transient
+    const crackOsc = this.ctx.createOscillator();
+    const crackGain = this.ctx.createGain();
+    crackOsc.type = 'sawtooth';
+    crackOsc.frequency.setValueAtTime(380, now);
+    crackOsc.frequency.exponentialRampToValueAtTime(92, now + 0.11);
+    crackGain.gain.setValueAtTime(0.001, now);
+    crackGain.gain.exponentialRampToValueAtTime(0.22, now + 0.012);
+    crackGain.gain.exponentialRampToValueAtTime(0.001, now + 0.13);
+    crackOsc.connect(crackGain);
+    crackGain.connect(this.masterGain);
+    crackOsc.start(now);
+    crackOsc.stop(now + 0.15);
+
+    const crackBuf = this.createNoiseBuffer(this.ctx, 0.14, false);
+    const crackSrc = this.ctx.createBufferSource();
+    crackSrc.buffer = crackBuf;
+    const crackFilter = this.ctx.createBiquadFilter();
+    crackFilter.type = 'bandpass';
+    crackFilter.frequency.setValueAtTime(2400, now);
+    crackFilter.Q.value = 1.4;
+    const crackNoiseGain = this.ctx.createGain();
+    crackNoiseGain.gain.setValueAtTime(0.26, now);
+    crackNoiseGain.gain.exponentialRampToValueAtTime(0.001, now + 0.1);
+    crackSrc.connect(crackFilter);
+    crackFilter.connect(crackNoiseGain);
+    crackNoiseGain.connect(this.masterGain);
+    crackSrc.start(now);
+
+    // 2. Energetic vacuum engine light-up fwoosh swell
+    const whooshBuf = this.createNoiseBuffer(this.ctx, 0.9, false);
+    const whooshSrc = this.ctx.createBufferSource();
+    whooshSrc.buffer = whooshBuf;
+    const whooshFilter = this.ctx.createBiquadFilter();
+    whooshFilter.type = 'bandpass';
+    whooshFilter.Q.value = 0.95;
+    whooshFilter.frequency.setValueAtTime(320, now + 0.02);
+    whooshFilter.frequency.exponentialRampToValueAtTime(1480, now + 0.16);
+    whooshFilter.frequency.exponentialRampToValueAtTime(460, now + 0.82);
+    const whooshGain = this.ctx.createGain();
+    whooshGain.gain.setValueAtTime(0.001, now + 0.02);
+    whooshGain.gain.exponentialRampToValueAtTime(0.32, now + 0.12);
+    whooshGain.gain.exponentialRampToValueAtTime(0.001, now + 0.86);
+    whooshSrc.connect(whooshFilter);
+    whooshFilter.connect(whooshGain);
+    whooshGain.connect(this.masterGain);
+    whooshSrc.start(now + 0.02);
+
+    // 3. Warm sub-bass ignition punch
+    const subOsc = this.ctx.createOscillator();
+    const subGain = this.ctx.createGain();
+    subOsc.type = 'sine';
+    subOsc.frequency.setValueAtTime(132, now + 0.02);
+    subOsc.frequency.exponentialRampToValueAtTime(56, now + 0.42);
+    subGain.gain.setValueAtTime(0.001, now + 0.02);
+    subGain.gain.exponentialRampToValueAtTime(0.26, now + 0.06);
+    subGain.gain.exponentialRampToValueAtTime(0.001, now + 0.46);
+    subOsc.connect(subGain);
+    subGain.connect(this.masterGain);
+    subOsc.start(now + 0.02);
+    subOsc.stop(now + 0.48);
+  }
+
   public playOrbitChime(): void {
     if (!this.ctx || !this.masterGain || this.muted) return;
     const now = this.ctx.currentTime;
@@ -300,6 +367,59 @@ export class ProceduralAudio {
     filter.connect(g);
     g.connect(this.masterGain);
     src.start(now);
+  }
+
+  public playChuteDisreefSnap(): void {
+    if (!this.ctx || !this.masterGain || this.muted) return;
+    const now = this.ctx.currentTime;
+
+    // 1. Crisp reefing-line cutter release snap
+    const snapBuf = this.createNoiseBuffer(this.ctx, 0.12, false);
+    const snapSrc = this.ctx.createBufferSource();
+    snapSrc.buffer = snapBuf;
+    const snapFilter = this.ctx.createBiquadFilter();
+    snapFilter.type = 'highpass';
+    snapFilter.frequency.setValueAtTime(1350, now);
+    const snapGain = this.ctx.createGain();
+    snapGain.gain.setValueAtTime(0.24, now);
+    snapGain.gain.exponentialRampToValueAtTime(0.001, now + 0.085);
+    snapSrc.connect(snapFilter);
+    snapFilter.connect(snapGain);
+    snapGain.connect(this.masterGain);
+    snapSrc.start(now);
+
+    // 2. Deep satisfying secondary canopy air-catch whoomp
+    const thumpOsc = this.ctx.createOscillator();
+    const thumpGain = this.ctx.createGain();
+    thumpOsc.type = 'sine';
+    thumpOsc.frequency.setValueAtTime(118, now + 0.025);
+    thumpOsc.frequency.exponentialRampToValueAtTime(38, now + 0.38);
+    thumpGain.gain.setValueAtTime(0.001, now + 0.025);
+    thumpGain.gain.exponentialRampToValueAtTime(0.38, now + 0.065);
+    thumpGain.gain.exponentialRampToValueAtTime(0.001, now + 0.42);
+    thumpOsc.connect(thumpGain);
+    thumpGain.connect(this.masterGain);
+    thumpOsc.start(now + 0.025);
+    thumpOsc.stop(now + 0.44);
+
+    // 3. Wide billowing triple-canopy fabric rush
+    const billowBuf = this.createNoiseBuffer(this.ctx, 0.68, true);
+    const billowSrc = this.ctx.createBufferSource();
+    billowSrc.buffer = billowBuf;
+    const billowFilter = this.ctx.createBiquadFilter();
+    billowFilter.type = 'bandpass';
+    billowFilter.Q.value = 0.85;
+    billowFilter.frequency.setValueAtTime(260, now + 0.03);
+    billowFilter.frequency.exponentialRampToValueAtTime(620, now + 0.14);
+    billowFilter.frequency.exponentialRampToValueAtTime(210, now + 0.62);
+    const billowGain = this.ctx.createGain();
+    billowGain.gain.setValueAtTime(0.001, now + 0.03);
+    billowGain.gain.exponentialRampToValueAtTime(0.38, now + 0.12);
+    billowGain.gain.exponentialRampToValueAtTime(0.001, now + 0.65);
+    billowSrc.connect(billowFilter);
+    billowFilter.connect(billowGain);
+    billowGain.connect(this.masterGain);
+    billowSrc.start(now + 0.03);
   }
 
   public playSplashdownCelebration(): void {

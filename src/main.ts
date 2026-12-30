@@ -44,6 +44,21 @@ class TinyLiftoffApp {
   private elapsedTotal = 0;
   private padTapBoopTimer = 0;
 
+  // Dramatic staging clamp latch angles & detached booster RCS timer
+  private stage1ClampOpen = 0;
+  private stage2ClampOpen = 0;
+  private stage1SepActive = false;
+  private stage2SepActive = false;
+  private boosterRcsTimer = 0;
+
+  // Real damped-harmonic pendulum & gust physics for dynamic parachute descent
+  private chuteSwayX = 0;
+  private chuteSwayZ = 0;
+  private chuteSwayVelX = 0;
+  private chuteSwayVelZ = 0;
+  private chuteSpinYaw = 0;
+  private chuteDisreefRecoil = 0;
+
   // Landing surface & touchdown animation state
   private landingSurface: 'water' | 'land' = 'water';
   private landingSurfaceLocked = false;
@@ -69,6 +84,8 @@ class TinyLiftoffApp {
     this.studio = new Studio(canvas);
     this.cameraRig = new CameraRig(this.studio.camera, canvas);
     this.environment = new SpaceEnvironment();
+    // Apply GPU's max supported anisotropic filtering (up to 16x) to 8K Earth & pad textures
+    this.environment.setMaxAnisotropy(this.studio.getMaxAnisotropy());
     this.effects = new FlightEffects();
     this.fsm = new FlightStateMachine(this.spec);
     this.physics = new FlightPhysics(this.spec);
@@ -130,7 +147,7 @@ class TinyLiftoffApp {
   private buildAndMountRocket(): void {
     this.rocketBuild = this.spec.buildMeshes();
 
-    // Build subtle aerospace recovery strobe LED mounted on Stage 3 parachute bay rim
+    // Subtle aerospace recovery strobe LED mounted on Stage 3 parachute bay rim
     this.recoveryBeaconGroup.clear();
     this.recoveryBeaconMat = new THREE.MeshStandardMaterial({
       color: 0xff5a2a,
@@ -139,7 +156,7 @@ class TinyLiftoffApp {
       roughness: 0.22,
       metalness: 0.12,
     });
-    const ledSphere = new THREE.Mesh(new THREE.SphereGeometry(0.085, 12, 10), this.recoveryBeaconMat);
+    const ledSphere = new THREE.Mesh(new THREE.SphereGeometry(0.085, 16, 12), this.recoveryBeaconMat);
     this.recoveryBeaconGroup.add(ledSphere);
 
     this.recoveryBeaconHaloMat = new THREE.MeshBasicMaterial({
@@ -151,7 +168,7 @@ class TinyLiftoffApp {
       fog: false,
     });
     this.recoveryBeaconHalo = new THREE.Mesh(
-      new THREE.SphereGeometry(0.19, 12, 10),
+      new THREE.SphereGeometry(0.19, 16, 12),
       this.recoveryBeaconHaloMat
     );
     this.recoveryBeaconGroup.add(this.recoveryBeaconHalo);
@@ -191,6 +208,19 @@ class TinyLiftoffApp {
     this.activeRocketGroup.add(this.effects.plumeGroup);
     this.activeRocketGroup.add(this.effects.reentryGroup);
 
+    // Reset articulated separation clamp latches to closed position
+    this.stage1ClampOpen = 0;
+    this.stage2ClampOpen = 0;
+    this.stage1SepActive = false;
+    this.stage2SepActive = false;
+    this.boosterRcsTimer = 0;
+    for (const clamp of this.rocketBuild.handles?.stage1Clamps ?? []) {
+      clamp.rotation.z = 0;
+    }
+    for (const clamp of this.rocketBuild.handles?.stage2Clamps ?? []) {
+      clamp.rotation.z = 0;
+    }
+
     const noseCap = this.rocketBuild.handles?.noseCap;
     if (noseCap) {
       noseCap.position.set(0, 4.3, 0);
@@ -204,6 +234,18 @@ class TinyLiftoffApp {
     this.rocketBuild.parachutes.scale.setScalar(0.001);
     this.rocketBuild.parachutes.visible = false;
     this.rocketBuild.stage3.add(this.rocketBuild.parachutes);
+
+    // Reset individual parachute canopies & pendulum state
+    this.chuteSwayX = 0;
+    this.chuteSwayZ = 0;
+    this.chuteSwayVelX = 0;
+    this.chuteSwayVelZ = 0;
+    this.chuteSpinYaw = 0;
+    this.chuteDisreefRecoil = 0;
+    for (const canopy of this.rocketBuild.handles?.chuteCanopies ?? []) {
+      canopy.scale.set(1, 1, 1);
+      canopy.rotation.set(0, 0, -0.34);
+    }
 
     this.recoveryBeaconGroup.visible = false;
     this.recoveryBeaconMat.emissiveIntensity = 0;
@@ -253,6 +295,8 @@ class TinyLiftoffApp {
           break;
 
         case 'STAGE1_SEPARATED': {
+          this.stage1SepActive = true;
+          this.boosterRcsTimer = 0;
           this.audio.playStageSeparation();
           this.activeRocketGroup.remove(this.rocketBuild.stage1);
           this.rocketBuild.stage1.position.set(0, -s1.heightM / 2, 0);
@@ -265,7 +309,7 @@ class TinyLiftoffApp {
           this.rocketBuild.stage2.position.set(0, 0, 0);
           this.rocketBuild.stage3.position.set(0, s2.heightM, 0);
 
-          // Align activeRocketGroup.position to new COM pivot so stage-sep flash sits right on the seam
+          // Align activeRocketGroup.position to new COM pivot so radial staging jets sit right on the seam
           const newCenterY = (s2.heightM + s3.heightM) * 0.5;
           this.tmpComOffset.set(0, newCenterY, 0).applyQuaternion(currentQuat);
           this.activeRocketGroup.position.set(
@@ -282,11 +326,17 @@ class TinyLiftoffApp {
             false,
             currentQuat
           );
-          this.effects.triggerStageSepFlash(this.activeRocketGroup.position, currentQuat);
+          this.effects.triggerStageSepBurst(this.activeRocketGroup.position, currentQuat, false);
           break;
         }
 
+        case 'STAGE2_IGNITER_FLASH':
+          this.audio.playStage2IgniterWhoosh();
+          this.effects.triggerStage2IgniterFlash(this.activeRocketGroup.position, currentQuat);
+          break;
+
         case 'STAGE2_SEPARATED': {
+          this.stage2SepActive = true;
           this.audio.playStageSeparation();
           this.activeRocketGroup.remove(this.rocketBuild.stage2);
           this.rocketBuild.stage2.position.set(0, -s2.heightM / 2, 0);
@@ -314,7 +364,7 @@ class TinyLiftoffApp {
             true,
             currentQuat
           );
-          this.effects.triggerStageSepFlash(this.activeRocketGroup.position, currentQuat);
+          this.effects.triggerStageSepBurst(this.activeRocketGroup.position, currentQuat, true);
           break;
         }
 
@@ -329,6 +379,9 @@ class TinyLiftoffApp {
         case 'CHUTES_DEPLOYED': {
           this.determineLandingSurface();
           this.audio.playParachuteSnap();
+          // Give initial wind-catch sway impulse when canopies pop out
+          this.chuteSwayVelZ = 0.55;
+          this.chuteSwayVelX = -0.35;
           const noseCap = this.rocketBuild.handles?.noseCap;
           if (noseCap) {
             this.rocketBuild.stage3.remove(noseCap);
@@ -341,6 +394,13 @@ class TinyLiftoffApp {
           this.rocketBuild.parachutes.visible = true;
           break;
         }
+
+        case 'CHUTES_DISREEFED':
+          this.audio.playChuteDisreefSnap();
+          this.chuteDisreefRecoil = 1.0;
+          this.chuteSwayVelZ += 0.45;
+          this.chuteSwayVelX -= 0.25;
+          break;
 
         case 'SPLASHDOWN':
           this.determineLandingSurface();
@@ -385,15 +445,32 @@ class TinyLiftoffApp {
   private animateRocketVisuals(dt: number, snapshot: FlightSnapshot, activeCenterY: number): void {
     const t = this.elapsedTotal;
 
-    // 1. Engine bell inner & radiative vacuum nozzle glow
+    // 1. Engine bell inner & radiative vacuum nozzle glow (plus bright TEA-TEB igniter glow!)
     const s1Glow = snapshot.stage1Attached ? snapshot.throttle * 3.8 : 0;
     for (const mat of this.rocketBuild.handles?.stage1NozzleGlow ?? []) {
       mat.emissiveIntensity = s1Glow;
     }
     const s2Active = !snapshot.stage1Attached && snapshot.stage2Attached && snapshot.throttle > 0.01;
-    const s2TargetGlow = s2Active ? 2.8 : 0;
+    const s2IgniterGlow = snapshot.stage2IgniterActive ? 3.5 : 0;
+    const s2TargetGlow = Math.max(s2IgniterGlow, s2Active ? 2.8 * snapshot.throttle : 0);
     for (const mat of this.rocketBuild.handles?.stage2NozzleGlow ?? []) {
-      mat.emissiveIntensity += (s2TargetGlow - mat.emissiveIntensity) * Math.min(1, dt * 3.2);
+      mat.emissiveIntensity += (s2TargetGlow - mat.emissiveIntensity) * Math.min(1, dt * 4.5);
+    }
+
+    // 1B. Articulated separation clamp latches swinging dramatically outward during staging!
+    if (this.stage1SepActive && this.stage1ClampOpen < 1) {
+      this.stage1ClampOpen = Math.min(1, this.stage1ClampOpen + dt * 2.4);
+      const ease = 1 - Math.pow(1 - this.stage1ClampOpen, 3);
+      for (const clamp of this.rocketBuild.handles?.stage1Clamps ?? []) {
+        clamp.rotation.z = -1.38 * ease;
+      }
+    }
+    if (this.stage2SepActive && this.stage2ClampOpen < 1) {
+      this.stage2ClampOpen = Math.min(1, this.stage2ClampOpen + dt * 2.2);
+      const ease = 1 - Math.pow(1 - this.stage2ClampOpen, 3);
+      for (const clamp of this.rocketBuild.handles?.stage2Clamps ?? []) {
+        clamp.rotation.z = -1.38 * ease;
+      }
     }
 
     // Recovery beacon LED stays hidden until LANDED
@@ -416,12 +493,10 @@ class TinyLiftoffApp {
       this.activeRocketGroup.position.set(Math.sin(t * 70) * vib, 0, Math.cos(t * 64) * vib);
       this.activeRocketGroup.rotation.set(0, 0, 0);
     } else if (snapshot.phase === 'STAGE1_ASCENT' || snapshot.phase === 'STAGE2_ASCENT') {
-      // Smooth parabolic gravity-turn tilt: 0 deg vertical off pad -> 60 deg MECO -> 90 deg sideways in LEO!
       const wobbleZ = Math.cos(t * 3.8) * 0.004;
       const wobbleX = Math.sin(t * 4.5) * 0.004;
       this.activeRocketGroup.rotation.set(wobbleX, 0, -snapshot.pitchRad + wobbleZ);
 
-      // Keep active spacecraft's true center of mass locked at (0, activeCenterY, 0) as it pitches sideways!
       this.tmpComOffset.set(0, activeCenterY, 0).applyQuaternion(this.activeRocketGroup.quaternion);
       this.activeRocketGroup.position.set(
         -this.tmpComOffset.x,
@@ -429,7 +504,6 @@ class TinyLiftoffApp {
         -this.tmpComOffset.z
       );
     } else if (snapshot.phase === 'ORBIT') {
-      // Indefinite sideways orbital cruise around true-scale Earth (pitchRad = PI/2)!
       const targetRotZ = -snapshot.pitchRad + Math.sin(t * 0.55) * 0.03;
       const targetRotX = Math.cos(t * 0.42) * 0.04;
       this.activeRocketGroup.rotation.z += (targetRotZ - this.activeRocketGroup.rotation.z) * Math.min(1, dt * 3.0);
@@ -443,7 +517,6 @@ class TinyLiftoffApp {
         -this.tmpComOffset.z
       );
     } else if (snapshot.phase === 'REENTRY_DESCENT') {
-      // Heat-shield-first re-entry following parabolic entry pitch -> straightening smoothly to vertical!
       const buffet = snapshot.reentryHeat * 0.045;
       const targetZ = -snapshot.pitchRad + Math.sin(t * 19) * buffet;
       const targetX = Math.cos(t * 15) * buffet;
@@ -458,19 +531,81 @@ class TinyLiftoffApp {
         -this.tmpComOffset.z
       );
     } else if (snapshot.phase === 'CHUTE_DESCENT') {
+      // Dynamic 2-stage reefed -> disreefed parachute opening + real damped-harmonic pendulum gusts!
       const p = snapshot.chuteDeployProgress;
-      const elastic = p < 1 ? 1 - Math.pow(1 - p, 3) + Math.sin(p * Math.PI) * 0.12 : 1;
-      const canopyScale = Math.max(0.001, elastic);
+      const reef = snapshot.chuteReefFactor;
+      this.chuteDisreefRecoil = Math.max(0, this.chuteDisreefRecoil - dt * 1.8);
+
+      // Phase A (0..0.35): risers shoot straight upward; Phase B (0.35..0.72): reefed narrow bundle;
+      // Phase C (reef 0..1): full billowing triple canopies with crisp elastic snap overshoot!
+      const riserStretch = THREE.MathUtils.clamp(p / 0.35, 0.01, 1);
+      const reefInflate = THREE.MathUtils.clamp((p - 0.25) / 0.45, 0, 1);
+      const snapOvershoot = Math.sin(reef * Math.PI) * 0.11;
+      const radialWidth =
+        THREE.MathUtils.lerp(0.14, 0.56, reefInflate) +
+        THREE.MathUtils.lerp(0, 0.44, reef) +
+        snapOvershoot;
+      const verticalLength =
+        THREE.MathUtils.lerp(0.05, 0.92, riserStretch) +
+        THREE.MathUtils.lerp(0, 0.12, reef) -
+        this.chuteDisreefRecoil * 0.08;
+
       this.rocketBuild.parachutes.visible = true;
       this.rocketBuild.parachutes.rotation.set(0, 0, 0);
-      this.rocketBuild.parachutes.scale.set(canopyScale, canopyScale, canopyScale);
+      this.rocketBuild.parachutes.scale.set(
+        Math.max(0.01, radialWidth),
+        Math.max(0.01, verticalLength),
+        Math.max(0.01, radialWidth)
+      );
 
-      const swayZ = Math.sin(t * 1.45) * 0.14 * p;
-      const swayX = Math.cos(t * 1.05) * 0.09 * p;
-      this.activeRocketGroup.rotation.z += (swayZ - this.activeRocketGroup.rotation.z) * Math.min(1, dt * 3.5);
-      this.activeRocketGroup.rotation.x += (swayX - this.activeRocketGroup.rotation.x) * Math.min(1, dt * 3.5);
-      this.activeRocketGroup.rotation.y += (0 - this.activeRocketGroup.rotation.y) * Math.min(1, dt * 2.5);
-      this.activeRocketGroup.position.set(0, 0, 0);
+      // Independent canopy breathing, fabric ripple & cord sway on each of the 3 canopies!
+      const speedRatio = THREE.MathUtils.clamp(Math.abs(snapshot.verticalSpeedMps) / 38, 0.3, 1.5);
+      const canopies = this.rocketBuild.handles?.chuteCanopies ?? [];
+      for (let i = 0; i < canopies.length; i++) {
+        const canopy = canopies[i];
+        const ph = i * 2.094; // 120° phase offset
+        const breathe = 1.0 + Math.sin(t * (4.4 + i * 0.4) + ph) * 0.048 * speedRatio;
+        const flutter = Math.sin(t * (11.0 + i * 1.3) + ph) * 0.018 * speedRatio;
+        const spreadBase = THREE.MathUtils.lerp(-0.18, -0.36, reef);
+        const tiltOsc = Math.sin(t * 2.3 + ph) * 0.055 * (0.4 + 0.6 * reef);
+        canopy.scale.set(breathe + flutter, 1.0 - (breathe - 1.0) * 0.45, breathe - flutter);
+        canopy.rotation.z = spreadBase + tiltOsc;
+        canopy.rotation.x = Math.cos(t * 1.9 + ph) * 0.04;
+      }
+
+      // Real damped-harmonic pendulum physics driven by layered coastal wind gusts
+      const gustZ =
+        (Math.sin(t * 0.85) * 0.55 + Math.sin(t * 1.95 + 1.1) * 0.32 + Math.cos(t * 3.1) * 0.14) *
+        0.55 *
+        p;
+      const gustX =
+        (Math.cos(t * 0.72 + 0.6) * 0.48 + Math.sin(t * 1.68) * 0.28) * 0.42 * p;
+
+      const springK = 3.2;
+      const dampingC = 1.35;
+      const accZ = -springK * this.chuteSwayZ - dampingC * this.chuteSwayVelZ + gustZ;
+      const accX = -springK * this.chuteSwayX - dampingC * this.chuteSwayVelX + gustX;
+
+      this.chuteSwayVelZ += accZ * dt;
+      this.chuteSwayVelX += accX * dt;
+      this.chuteSwayZ = THREE.MathUtils.clamp(this.chuteSwayZ + this.chuteSwayVelZ * dt, -0.32, 0.32);
+      this.chuteSwayX = THREE.MathUtils.clamp(this.chuteSwayX + this.chuteSwayVelX * dt, -0.26, 0.26);
+
+      // Gentle aerodynamic capsule yaw drift beneath swivel ring + subtle recoil bounce on disreef
+      this.chuteSpinYaw += dt * (0.24 * Math.sin(t * 0.45));
+      const disreefLift = this.chuteDisreefRecoil * 0.45;
+
+      this.activeRocketGroup.rotation.z +=
+        (this.chuteSwayZ - this.activeRocketGroup.rotation.z) * Math.min(1, dt * 6.0);
+      this.activeRocketGroup.rotation.x +=
+        (this.chuteSwayX - this.activeRocketGroup.rotation.x) * Math.min(1, dt * 6.0);
+      this.activeRocketGroup.rotation.y +=
+        (this.chuteSpinYaw - this.activeRocketGroup.rotation.y) * Math.min(1, dt * 2.5);
+      this.activeRocketGroup.position.set(
+        Math.sin(this.chuteSwayZ) * 0.55,
+        disreefLift + Math.sin(t * 2.6) * 0.08,
+        Math.sin(this.chuteSwayX) * 0.55
+      );
     } else if (snapshot.phase === 'LANDED') {
       this.impactElapsed += dt;
 
@@ -483,7 +618,6 @@ class TinyLiftoffApp {
       this.recoveryBeaconHalo.scale.setScalar(0.85 + 0.55 * pulse);
 
       if (this.landingSurface === 'water') {
-        // Water Splashdown: ~2.2s damped spring splash plunge & buoyancy rebound -> gentle ocean wave bobbing
         const plungeY =
           -1.45 * Math.exp(-this.impactElapsed * 1.9) * Math.sin(this.impactElapsed * 4.8);
         const bobBlend = THREE.MathUtils.clamp(this.impactElapsed / 2.2, 0, 1);
@@ -498,7 +632,6 @@ class TinyLiftoffApp {
         this.activeRocketGroup.rotation.x += (waveX - this.activeRocketGroup.rotation.x) * Math.min(1, dt * 3.2);
         this.activeRocketGroup.rotation.y += (0 - this.activeRocketGroup.rotation.y) * Math.min(1, dt * 2.0);
 
-        // Parachutes gently tilt sideways (rotation.z -> 0.55) & settle/deflate over 3.5s onto the ocean
         const waterChuteT = THREE.MathUtils.clamp(this.impactElapsed / 3.5, 0, 1);
         const ease = waterChuteT * waterChuteT * (3 - 2 * waterChuteT);
         const sinkFade = 1 - THREE.MathUtils.clamp((this.impactElapsed - 3.5) / 1.5, 0, 1);
@@ -514,7 +647,6 @@ class TinyLiftoffApp {
           this.rocketBuild.parachutes.visible = false;
         }
       } else {
-        // Land Touchdown: ~1.4s cushioned elastic hop & settle onto y = 0 with slight ~5° resting cant
         const hopY =
           this.impactElapsed < 2.2
             ? Math.abs(Math.sin(this.impactElapsed * 6.5)) *
@@ -533,7 +665,6 @@ class TinyLiftoffApp {
           (targetRotX - this.activeRocketGroup.rotation.x) * Math.min(1, dt * 4.5);
         this.activeRocketGroup.rotation.y += (0 - this.activeRocketGroup.rotation.y) * Math.min(1, dt * 3.0);
 
-        // Parachutes billow downwind (rotation.z -> 1.15 rad), droop (scale.y -> 0.25), & collapse over 3s
         const landChuteT = THREE.MathUtils.clamp(this.impactElapsed / 3.0, 0, 1);
         const ease = landChuteT * landChuteT * (3 - 2 * landChuteT);
         const breeze = Math.sin(t * 1.7) * 0.022 * ease;
@@ -548,7 +679,7 @@ class TinyLiftoffApp {
       }
     }
 
-    // 3. Sync tumbling detached Rapier3D stages (anchored cleanly in activeRocketGroup origin offset)
+    // 3. Sync tumbling detached Rapier3D stages & fire detached Stage 1 cold-gas RCS flip puffs!
     const detachedList = this.physics.getDetachedTransforms();
     const seen = new Set<string>();
     for (const item of detachedList) {
@@ -562,6 +693,14 @@ class TinyLiftoffApp {
       wrapper.visible = true;
       wrapper.position.copy(item.position).add(this.activeRocketGroup.position);
       wrapper.quaternion.copy(item.quaternion);
+
+      if (item.id === 'stage1' && item.ageSeconds > 0.55 && item.ageSeconds < 14.0) {
+        this.boosterRcsTimer += dt;
+        if (this.boosterRcsTimer >= 0.34) {
+          this.boosterRcsTimer = 0;
+          this.effects.emitDetachedBoosterRcs(wrapper.position, wrapper.quaternion);
+        }
+      }
     }
     if (!seen.has('stage1')) this.detachedStage1Wrapper.visible = false;
     if (!seen.has('stage2')) this.detachedStage2Wrapper.visible = false;
@@ -617,7 +756,7 @@ class TinyLiftoffApp {
 
     const activeCenterY = this.getActiveCenterY(liveSnapshot);
 
-    // 4. Update rocket visuals, parabolic pitch attitude & detached Rapier3D stages
+    // 4. Update rocket visuals, parabolic pitch attitude, clamps & parachute pendulum physics
     this.animateRocketVisuals(dt, liveSnapshot, activeCenterY);
 
     // Soyuz-style soft-landing retro-cushion puff right before land touchdown (< 4.5 m)
@@ -635,7 +774,7 @@ class TinyLiftoffApp {
       this.audio.playRetroBurst();
     }
 
-    // 5. Update true-scale 6,371 km Earth (Manila starting point!) & local Manila Bay coastal spaceport
+    // 5. Update 8K dual-hemisphere NASA Earth (Manila starting point!) & local Manila Bay coastal spaceport
     this.environment.update(
       dt,
       liveSnapshot.altitudeMeters,
@@ -645,7 +784,7 @@ class TinyLiftoffApp {
       this.elapsedTotal
     );
 
-    // 6. Update tilted rocket fire, wispy steam, re-entry plasma & sparks
+    // 6. Update tilted rocket fire, 3D trajectory ribbon, minimal orbital trace & parachute wind streaks
     const isStage2 = !liveSnapshot.stage1Attached && liveSnapshot.stage2Attached;
     this.effects.update(dt, this.elapsedTotal, {
       phase: liveSnapshot.phase,
@@ -657,6 +796,9 @@ class TinyLiftoffApp {
       isStage2,
       rocketWorldPos: this.activeRocketGroup.position,
       rocketQuat: this.activeRocketGroup.quaternion,
+      verticalSpeedMps: liveSnapshot.verticalSpeedMps,
+      horizontalSpeedMps: liveSnapshot.horizontalSpeedMps,
+      pitchRad: liveSnapshot.pitchRad,
       spec: this.spec,
     });
 
@@ -690,7 +832,7 @@ class TinyLiftoffApp {
       chuteWind: liveSnapshot.phase === 'CHUTE_DESCENT' ? liveSnapshot.chuteDeployProgress : 0,
     });
 
-    // 9. Update HUD & render dual-pass (Pass 1: true-scale Earth, Pass 2: local rocket & Manila Bay)
+    // 9. Update HUD & render dual-pass (Pass 1: 8K Earth, Pass 2: local rocket & Manila Bay)
     this.hud.update(liveSnapshot);
     this.studio.render(this.environment.planetScene);
   };

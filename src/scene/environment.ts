@@ -1,10 +1,10 @@
 import * as THREE from 'three';
 import type { FlightPhase } from '../core/stateMachine';
 import {
-  createEarthNormalTexture,
+  createEarthHemisphereTextures,
   createGlobalCloudsTexture,
-  createSatelliteEarthTexture,
   isLandAt,
+  type EarthHemisphereTextures,
 } from './earthMap';
 
 // Visual planetary scale in Pass 1 (1 planet unit = 1 km) for smooth round curvature
@@ -499,7 +499,10 @@ export class SpaceEnvironment {
 
   private earthOrbitPivot = new THREE.Group();
   private earthBodyGroup = new THREE.Group();
-  private earthSphere: THREE.Mesh;
+  private earthTextures: EarthHemisphereTextures;
+  private earthWestMesh: THREE.Mesh;
+  private earthEastMesh: THREE.Mesh;
+  private globalCloudsTex: THREE.Texture;
   private globalCloudsMesh: THREE.Mesh;
   private globalCloudsMat: THREE.MeshStandardMaterial;
   private atmoRimMesh: THREE.Mesh;
@@ -524,6 +527,8 @@ export class SpaceEnvironment {
   private coastalOceanMesh: THREE.Mesh;
   private coastalOceanMat: THREE.MeshStandardMaterial;
   private coastalOceanTex: THREE.CanvasTexture;
+  private concreteTex!: THREE.CanvasTexture;
+  private scrubTex: THREE.CanvasTexture;
 
   private cloudGroup = new THREE.Group();
   private localCloudMat!: THREE.SpriteMaterial;
@@ -661,23 +666,41 @@ export class SpaceEnvironment {
     this.starPoints = new THREE.Points(starGeo, this.starMat);
     this.planetScene.add(this.starPoints);
 
-    // 1D. Real 4K NASA Blue Marble Satellite Earth + 2K Topography Normal Relief (glare-free matte)
-    const earthGeo = new THREE.SphereGeometry(R_PLANET_KM, 192, 128);
-    const earthMat = new THREE.MeshStandardMaterial({
-      map: createSatelliteEarthTexture(),
-      normalMap: createEarthNormalTexture(),
-      normalScale: new THREE.Vector2(0.75, 0.75),
-      roughness: 0.92,
+    // 1D. True 8K (8192x4096 combined) dual-hemisphere NASA Blue Marble Satellite Earth
+    // + matching hemisphere topography normal maps (glare-free matte, <= 4096 per GPU texture).
+    // West: phiStart = 0, phiLength = PI -> u = 0..1 maps lon = -180..0
+    // East: phiStart = PI, phiLength = PI -> u = 0..1 maps lon = 0..+180
+    this.earthTextures = createEarthHemisphereTextures();
+
+    const earthWestGeo = new THREE.SphereGeometry(R_PLANET_KM, 128, 160, 0, Math.PI);
+    const earthWestMat = new THREE.MeshStandardMaterial({
+      map: this.earthTextures.westMap,
+      normalMap: this.earthTextures.westNormal,
+      normalScale: new THREE.Vector2(0.85, 0.85),
+      roughness: 0.90,
       metalness: 0.0,
       fog: false,
     });
-    this.earthSphere = new THREE.Mesh(earthGeo, earthMat);
-    this.earthBodyGroup.add(this.earthSphere);
+    this.earthWestMesh = new THREE.Mesh(earthWestGeo, earthWestMat);
+    this.earthBodyGroup.add(this.earthWestMesh);
+
+    const earthEastGeo = new THREE.SphereGeometry(R_PLANET_KM, 128, 160, Math.PI, Math.PI);
+    const earthEastMat = new THREE.MeshStandardMaterial({
+      map: this.earthTextures.eastMap,
+      normalMap: this.earthTextures.eastNormal,
+      normalScale: new THREE.Vector2(0.85, 0.85),
+      roughness: 0.90,
+      metalness: 0.0,
+      fog: false,
+    });
+    this.earthEastMesh = new THREE.Mesh(earthEastGeo, earthEastMat);
+    this.earthBodyGroup.add(this.earthEastMesh);
 
     // 1E. Subtle Global Cloud Wisps (very low max opacity 0.18 above 35 km so islands stay crisp)
     const cloudGeo = new THREE.SphereGeometry(R_CLOUDS_KM, 72, 48);
+    this.globalCloudsTex = createGlobalCloudsTexture();
     this.globalCloudsMat = new THREE.MeshStandardMaterial({
-      map: createGlobalCloudsTexture(),
+      map: this.globalCloudsTex,
       transparent: true,
       opacity: 0,
       depthWrite: false,
@@ -752,7 +775,7 @@ export class SpaceEnvironment {
       `,
     });
     this.atmoRimMesh = new THREE.Mesh(
-      new THREE.SphereGeometry(R_ATMO_RIM_KM, 96, 64),
+      new THREE.SphereGeometry(R_ATMO_RIM_KM, 192, 128),
       this.atmoRimMat
     );
     this.atmoRimMesh.visible = false;
@@ -794,21 +817,43 @@ export class SpaceEnvironment {
     this.root.add(this.coastalOceanMesh);
 
     // 2B. Offshore Manila Bay Launchpad Island + Corregidor / Bataan / Cavite Landmarks
-    const scrubTex = createCoastalScrubTexture();
-    this.buildLaunchpadIsland(scrubTex);
-    this.buildManilaBayArchipelago(scrubTex);
+    this.scrubTex = createCoastalScrubTexture();
+    this.buildLaunchpadIsland(this.scrubTex);
+    this.buildManilaBayArchipelago(this.scrubTex);
     this.launchSiteGroup.add(this.islandGroup);
     this.launchSiteGroup.add(this.archipelagoGroup);
     this.root.add(this.launchSiteGroup);
 
     // 2C. Sunlit Coastal Island Landing Plateau (for land touchdown mode)
-    this.buildLandingLandTerrain(scrubTex);
+    this.buildLandingLandTerrain(this.scrubTex);
     this.landingLandGroup.visible = false;
     this.root.add(this.landingLandGroup);
 
     // 2D. Local Troposphere Cloud Sprites (1.2 km -> 9.5 km)
     this.buildLocalClouds();
     this.root.add(this.cloudGroup);
+  }
+
+  /**
+   * Upgrades texture anisotropic filtering to the GPU's full supported maximum
+   * (typically 16x) so grazing-angle coastlines and pad concrete stay razor-sharp.
+   */
+  public setMaxAnisotropy(anisotropy: number): void {
+    const aniso = Math.max(1, anisotropy);
+    const textures: THREE.Texture[] = [
+      this.earthTextures.westMap,
+      this.earthTextures.eastMap,
+      this.earthTextures.westNormal,
+      this.earthTextures.eastNormal,
+      this.globalCloudsTex,
+      this.concreteTex,
+      this.coastalOceanTex,
+      this.scrubTex,
+    ];
+    for (const tex of textures) {
+      tex.anisotropy = aniso;
+      tex.needsUpdate = true;
+    }
   }
 
   /**
@@ -853,8 +898,8 @@ export class SpaceEnvironment {
     planetCamera.quaternion.copy(mainCamera.quaternion);
     planetCamera.fov = mainCamera.fov;
     planetCamera.aspect = mainCamera.aspect;
-    planetCamera.near = 0.02;
-    planetCamera.far = 160_000;
+    planetCamera.near = 0.5;
+    planetCamera.far = 120_000;
     planetCamera.position.set(
       mainCamera.position.x / 1000,
       mainCamera.position.y / 1000,
@@ -942,7 +987,7 @@ export class SpaceEnvironment {
     );
 
     // Subtle shallow coastal shoal apron beneath the sandy shoreline
-    const shoal = new THREE.Mesh(new THREE.CylinderGeometry(188, 236, 0.45, 36), shoalMat);
+    const shoal = new THREE.Mesh(new THREE.CylinderGeometry(188, 236, 0.45, 64), shoalMat);
     shoal.position.set(0, -3.45, 0);
     this.landingLandGroup.add(shoal);
 
@@ -951,7 +996,7 @@ export class SpaceEnvironment {
     this.landingLandGroup.add(plateau);
 
     // Flat compacted sandy-dirt touchdown clearing disk directly under (0, 0, 0)
-    const clearingGeo = new THREE.CircleGeometry(21, 32);
+    const clearingGeo = new THREE.CircleGeometry(21, 64);
     clearingGeo.rotateX(-Math.PI / 2);
     const clearing = new THREE.Mesh(clearingGeo, clearingMat);
     clearing.position.set(0, -0.025, 0);
@@ -990,7 +1035,7 @@ export class SpaceEnvironment {
   }
 
   private buildLaunchpadIsland(scrubTex: THREE.CanvasTexture): void {
-    const concreteTex = createWeatheredConcreteTexture();
+    this.concreteTex = createWeatheredConcreteTexture();
 
     const sandMat = this.registerFadeMaterial(
       new THREE.MeshStandardMaterial({ color: 0xbba889, roughness: 0.94, metalness: 0.0 })
@@ -999,7 +1044,7 @@ export class SpaceEnvironment {
       new THREE.MeshStandardMaterial({ map: scrubTex, roughness: 0.94, metalness: 0.0 })
     );
     const concreteMat = this.registerFadeMaterial(
-      new THREE.MeshStandardMaterial({ map: concreteTex, roughness: 0.88, metalness: 0.05 })
+      new THREE.MeshStandardMaterial({ map: this.concreteTex, roughness: 0.88, metalness: 0.05 })
     );
     const darkConcreteMat = this.registerFadeMaterial(
       new THREE.MeshStandardMaterial({ color: 0x343330, roughness: 0.92, metalness: 0.08 })
@@ -1044,24 +1089,24 @@ export class SpaceEnvironment {
     );
 
     // Shallow Manila Bay shoal shelf around offshore launch island
-    const shoal = new THREE.Mesh(new THREE.CylinderGeometry(124, 174, 0.5, 36), shoalMat);
-    shoal.position.set(6, -3.25, -4);
+    const shoal = new THREE.Mesh(new THREE.CylinderGeometry(124, 174, 0.5, 64), shoalMat);
+    shoal.position.set(6, -3.22, -4);
     this.islandGroup.add(shoal);
 
     // Coastal sandy beach rim
-    const beach = new THREE.Mesh(new THREE.CylinderGeometry(84, 138, 2.8, 36), sandMat);
+    const beach = new THREE.Mesh(new THREE.CylinderGeometry(84, 138, 2.8, 64), sandMat);
     beach.position.set(6, -3.5, -4);
     beach.receiveShadow = true;
     this.islandGroup.add(beach);
 
     // Muted olive coastal scrub plateau
-    const terrain = new THREE.Mesh(new THREE.CylinderGeometry(70, 86, 1.9, 36), scrubMat);
+    const terrain = new THREE.Mesh(new THREE.CylinderGeometry(70, 86, 1.9, 64), scrubMat);
     terrain.position.set(5, -2.1, -3);
     terrain.receiveShadow = true;
     this.islandGroup.add(terrain);
 
     // Wide weathered concrete launch apron
-    const apron = new THREE.Mesh(new THREE.CylinderGeometry(28, 32, 1.3, 32), concreteMat);
+    const apron = new THREE.Mesh(new THREE.CylinderGeometry(28, 32, 1.3, 64), concreteMat);
     apron.position.set(0, -1.25, 0);
     apron.receiveShadow = true;
     this.islandGroup.add(apron);
@@ -1084,7 +1129,7 @@ export class SpaceEnvironment {
     trench.receiveShadow = true;
     this.islandGroup.add(trench);
 
-    const mountRing = new THREE.Mesh(new THREE.TorusGeometry(2.55, 0.3, 12, 32), weatheredSteelMat);
+    const mountRing = new THREE.Mesh(new THREE.TorusGeometry(2.55, 0.3, 16, 64), weatheredSteelMat);
     mountRing.rotation.x = Math.PI / 2;
     mountRing.position.y = 0.06;
     mountRing.castShadow = true;
@@ -1422,7 +1467,7 @@ export class SpaceEnvironment {
       grp.rotation.y = def.rot;
 
       // Subtle shallow turquoise-slate shoal collar
-      const shoalGeo = new THREE.CylinderGeometry(1.06, 1.24, 0.35, 24);
+      const shoalGeo = new THREE.CylinderGeometry(1.06, 1.24, 0.35, 32);
       const shoal = new THREE.Mesh(shoalGeo, shoalMat);
       shoal.scale.set(def.rx, 1, def.rz);
       shoal.position.y = -0.18;
@@ -1439,11 +1484,11 @@ export class SpaceEnvironment {
         hangar.receiveShadow = true;
         grp.add(hangar);
 
-        const domeBase = new THREE.Mesh(new THREE.CylinderGeometry(6.2, 7.2, 5.2, 16), rockMat);
+        const domeBase = new THREE.Mesh(new THREE.CylinderGeometry(6.2, 7.2, 5.2, 32), rockMat);
         domeBase.position.set(16, 4.8, -8);
         grp.add(domeBase);
 
-        const radarDome = new THREE.Mesh(new THREE.SphereGeometry(7.0, 18, 12), domeMat);
+        const radarDome = new THREE.Mesh(new THREE.SphereGeometry(7.0, 32, 24), domeMat);
         radarDome.position.set(16, 10.6, -8);
         grp.add(radarDome);
       }

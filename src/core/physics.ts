@@ -144,11 +144,11 @@ export class FlightPhysics {
 
     // Compute separation impulse in rocket-local frame, rotated to match current pitch angle
     if (id === 'noseCap') {
-      this.tmpSepVel.set(3.2, 5.5, 2.0).applyQuaternion(q);
+      this.tmpSepVel.set(2.2, 3.6, 1.3).applyQuaternion(q);
     } else if (inOrbit) {
-      this.tmpSepVel.set(0.65, -3.8, -0.45).applyQuaternion(q);
+      this.tmpSepVel.set(0.35, -2.1, -0.25).applyQuaternion(q);
     } else {
-      this.tmpSepVel.set(1.8, -10.5, -1.3).applyQuaternion(q);
+      this.tmpSepVel.set(0.75, -3.6, -0.55).applyQuaternion(q);
     }
 
     const activeVel = this.activeBody.linvel();
@@ -172,11 +172,11 @@ export class FlightPhysics {
 
     const mass = body.mass();
     if (id === 'stage1') {
-      this.tmpTorque.set(mass * 0.9, mass * 0.25, -mass * 0.65).applyQuaternion(q);
+      this.tmpTorque.set(mass * 0.36, mass * 0.14, -mass * 0.28).applyQuaternion(q);
     } else if (id === 'stage2') {
-      this.tmpTorque.set(mass * 0.18, mass * 0.1, mass * 0.14).applyQuaternion(q);
+      this.tmpTorque.set(mass * 0.10, mass * 0.05, mass * 0.08).applyQuaternion(q);
     } else {
-      this.tmpTorque.set(mass * 2.0, mass * 1.0, -mass * 1.6).applyQuaternion(q);
+      this.tmpTorque.set(mass * 1.1, mass * 0.55, -mass * 0.9).applyQuaternion(q);
     }
     body.applyTorqueImpulse({ x: this.tmpTorque.x, y: this.tmpTorque.y, z: this.tmpTorque.z }, true);
 
@@ -288,10 +288,12 @@ export class FlightPhysics {
       netAccelX = thrustAccel * Math.sin(this.pitchRad) - dragX;
       netAccelY = thrustAccel * Math.cos(this.pitchRad) - gLocal * 3.95 - dragY;
     } else if (snapshot.phase === 'STAGE2_ASCENT') {
-      if (snapshot.stage2CoastRemaining > 0) {
-        // Brief 0.9s separation clearance coast under gravity before Stage 2 vacuum ignition
+      const spool = THREE.MathUtils.clamp(snapshot.throttle, 0, 1);
+      if (spool <= 0.001) {
+        // Pure zero-thrust separation coast matching detached Stage 1's 1G free-fall so Stage 1
+        // glides smoothly away at ~3.6 m/s in full view before Stage 2 vacuum ignition!
         netAccelX = 0;
-        netAccelY = -gLocal * 3.95;
+        netAccelY = -gLocal;
       } else {
         const burnProgress = 1 - snapshot.stage2FuelRatio;
         const remainingBurnSec = Math.max(0.6, snapshot.stage2FuelRatio * s2.burnSeconds);
@@ -302,24 +304,28 @@ export class FlightPhysics {
           ORBIT_PITCH_RAD,
           Math.pow(burnProgress, 0.72)
         );
-        this.pitchRad += (targetPitch - this.pitchRad) * Math.min(1, dt * 3.8);
+        this.pitchRad += (targetPitch - this.pitchRad) * Math.min(1, dt * 3.8 * spool);
 
         // Closed-loop Powered Explicit Guidance (PEG) to arc smoothly into 220 km apogee with vy -> 0
         const altErr = Math.max(0, TARGET_ORBIT_ALTITUDE_M - alt);
         const desiredVy = THREE.MathUtils.clamp((2.0 * altErr) / remainingBurnSec, 0, 7_200);
         const gainY = THREE.MathUtils.lerp(0.55, 2.5, smoothstep(0, 1, burnProgress));
-        netAccelY = THREE.MathUtils.clamp((desiredVy - currentVy) * gainY, -540, 480);
+        const poweredAccelY = THREE.MathUtils.clamp((desiredVy - currentVy) * gainY, -540, 480);
 
         // Horizontal acceleration to ~24,000 m/s (3x orbital speed) so Earth visibly glides underneath
         const totalMass = s2.dryMassKg + s2.fuelMassKg * snapshot.stage2FuelRatio + s3.dryMassKg + s3.fuelMassKg;
-        const baseHorizAccel = ((s2.thrustN * 3.0 * snapshot.throttle) / totalMass) * Math.sin(this.pitchRad) * 2.6;
+        const baseHorizAccel = ((s2.thrustN * 3.0) / totalMass) * Math.sin(this.pitchRad) * 2.6;
         const vxErr = TARGET_ORBIT_SPEED_MPS - currentVx;
         const guidedAx = vxErr / Math.max(1.2, remainingBurnSec);
-        netAccelX = THREE.MathUtils.clamp(
+        const poweredAccelX = THREE.MathUtils.clamp(
           THREE.MathUtils.lerp(baseHorizAccel, guidedAx * 1.15, smoothstep(0.12, 0.82, burnProgress)),
           0,
           1_250
         );
+
+        // Smoothly blend from free-fall coast to full vacuum thrust over the 0.95s spool-up
+        netAccelY = THREE.MathUtils.lerp(-gLocal, poweredAccelY, spool);
+        netAccelX = poweredAccelX * spool;
       }
     } else if (snapshot.phase === 'ORBIT') {
       // Indefinite circular Low Earth Orbit (~220 km, completely sideways at Math.PI / 2, ~24,000 m/s east)
@@ -444,7 +450,7 @@ export class FlightPhysics {
   private stepDetachedCleanup(dt: number): void {
     for (const [key, item] of this.detached.entries()) {
       const pos = item.body.translation();
-      if (item.ageSeconds > 28 || Math.hypot(pos.x, pos.y) > 2_500) {
+      if (item.ageSeconds > 36 || Math.abs(pos.y) > 4_500) {
         this.world.removeRigidBody(item.body);
         this.detached.delete(key);
       } else if (item.ageSeconds === 0) {

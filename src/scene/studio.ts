@@ -25,12 +25,11 @@ export class Studio {
     this.renderer = new THREE.WebGLRenderer({
       canvas,
       antialias: true,
-      logarithmicDepthBuffer: true,
       powerPreference: 'high-performance',
       alpha: false,
     });
     this.renderer.autoClear = false;
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2.75));
     this.renderer.setSize(window.innerWidth, window.innerHeight, false);
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.renderer.toneMappingExposure = 0.96;
@@ -48,9 +47,9 @@ export class Studio {
     this.scene.fog = this.fog;
 
     const aspect = Math.max(1, window.innerWidth) / Math.max(1, window.innerHeight);
-    this.camera = new THREE.PerspectiveCamera(48, aspect, 0.4, 80_000);
+    this.camera = new THREE.PerspectiveCamera(48, aspect, 0.4, 30_000);
     // Scaled-space planetary camera (1 unit = 1 km -> renders Earth & 85,000 km sky with zero jitter)
-    this.planetCamera = new THREE.PerspectiveCamera(48, aspect, 0.02, 160_000);
+    this.planetCamera = new THREE.PerspectiveCamera(48, aspect, 0.5, 120_000);
 
     this.setupBalancedDaylightEnvironmentMap();
 
@@ -140,10 +139,14 @@ export class Studio {
     pmrem.dispose();
   }
 
+  public getMaxAnisotropy(): number {
+    return Math.min(16, this.renderer.capabilities.getMaxAnisotropy());
+  }
+
   public readonly handleResize = (): void => {
     const width = Math.max(1, window.innerWidth);
     const height = Math.max(1, window.innerHeight);
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2.75));
     this.renderer.setSize(width, height, false);
     const aspect = width / height;
     const fov = aspect < 0.75 ? 52 : aspect < 1.1 ? 47 : 44;

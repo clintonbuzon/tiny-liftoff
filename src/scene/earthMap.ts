@@ -1,8 +1,10 @@
 import * as THREE from 'three';
 import earthCloudsUrl from '../assets/earth/earth_clouds_1024.png';
-import earthDayUrl from '../assets/earth/earth_day_4096.jpg';
-import earthNormalUrl from '../assets/earth/earth_normal_2048.jpg';
+import earthEastUrl from '../assets/earth/earth_east_4096.webp';
+import earthNormalEastUrl from '../assets/earth/earth_normal_east.webp';
+import earthNormalWestUrl from '../assets/earth/earth_normal_west.webp';
 import earthSpecularUrl from '../assets/earth/earth_specular_2048.jpg';
+import earthWestUrl from '../assets/earth/earth_west_4096.webp';
 
 const loader = new THREE.TextureLoader();
 
@@ -10,6 +12,13 @@ const MASK_W = 512;
 const MASK_H = 256;
 let landMask: Uint8Array | null = null;
 let landMaskLoading = false;
+
+export interface EarthHemisphereTextures {
+  westMap: THREE.Texture;
+  eastMap: THREE.Texture;
+  westNormal: THREE.Texture;
+  eastNormal: THREE.Texture;
+}
 
 /**
  * Loads NASA's real 2K land/water specular mask into a compact 512x256 Uint8Array
@@ -38,44 +47,51 @@ function ensureLandMaskLoaded(): void {
   img.src = earthSpecularUrl;
 }
 
-/**
- * Real 4K (4096x2048) NASA Blue Marble Next Generation equirectangular daytime satellite map.
- * Bundled 100% offline inside the Vite/Capacitor app assets.
- */
-export function createSatelliteEarthTexture(): THREE.CanvasTexture | THREE.Texture {
-  ensureLandMaskLoaded();
-  const tex = loader.load(earthDayUrl);
-  tex.colorSpace = THREE.SRGBColorSpace;
-  tex.wrapS = THREE.RepeatWrapping;
+function configureHemisphereTexture(
+  tex: THREE.Texture,
+  isColor: boolean,
+  maxAnisotropy: number
+): THREE.Texture {
+  if (isColor) {
+    tex.colorSpace = THREE.SRGBColorSpace;
+  }
+  tex.wrapS = THREE.ClampToEdgeWrapping;
   tex.wrapT = THREE.ClampToEdgeWrapping;
-  tex.anisotropy = 8;
   tex.minFilter = THREE.LinearMipmapLinearFilter;
   tex.magFilter = THREE.LinearFilter;
   tex.generateMipmaps = true;
+  tex.anisotropy = maxAnisotropy;
   return tex;
 }
 
 /**
- * Real 2K (2048x1024) Earth topography normal map for authentic mountain relief
- * (Philippine Cordillera, Taiwan ranges, Japanese Alps, Himalayas, Andes).
+ * True 8K (8192x4096 combined) dual-hemisphere NASA Blue Marble Next Generation textures
+ * (West: lon -180..0, East: lon 0..+180) + matching hemisphere topography normal maps.
+ * Each texture stays <= 4096x4096 so every mobile WebGL2 GPU renders at full sharpness
+ * with ClampToEdgeWrapping for zero seam bleed at the prime meridian and antimeridian.
  */
-export function createEarthNormalTexture(): THREE.Texture {
-  const tex = loader.load(earthNormalUrl);
-  tex.wrapS = THREE.RepeatWrapping;
-  tex.wrapT = THREE.ClampToEdgeWrapping;
-  tex.anisotropy = 8;
-  return tex;
+export function createEarthHemisphereTextures(maxAnisotropy = 8): EarthHemisphereTextures {
+  ensureLandMaskLoaded();
+  return {
+    westMap: configureHemisphereTexture(loader.load(earthWestUrl), true, maxAnisotropy),
+    eastMap: configureHemisphereTexture(loader.load(earthEastUrl), true, maxAnisotropy),
+    westNormal: configureHemisphereTexture(loader.load(earthNormalWestUrl), false, maxAnisotropy),
+    eastNormal: configureHemisphereTexture(loader.load(earthNormalEastUrl), false, maxAnisotropy),
+  };
 }
 
 /**
  * Real NASA satellite global cloud cover layer (subtle transparent overlay).
  */
-export function createGlobalCloudsTexture(): THREE.Texture {
+export function createGlobalCloudsTexture(maxAnisotropy = 4): THREE.Texture {
   const tex = loader.load(earthCloudsUrl);
   tex.colorSpace = THREE.SRGBColorSpace;
   tex.wrapS = THREE.RepeatWrapping;
   tex.wrapT = THREE.ClampToEdgeWrapping;
-  tex.anisotropy = 4;
+  tex.minFilter = THREE.LinearMipmapLinearFilter;
+  tex.magFilter = THREE.LinearFilter;
+  tex.generateMipmaps = true;
+  tex.anisotropy = maxAnisotropy;
   return tex;
 }
 

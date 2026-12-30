@@ -27,6 +27,10 @@ export interface RocketBuildResult {
     stage2NozzleGlow?: THREE.MeshStandardMaterial[];
     noseCap?: THREE.Object3D;
     chuteCanopies?: THREE.Group[];
+    /** Articulated separation clamp latch pivots around Stage 1/2 seam (rotate local rotation.z negatively to swing outward). */
+    stage1Clamps?: THREE.Object3D[];
+    /** Articulated separation clamp latch pivots around Stage 2/3 seam (rotate local rotation.z negatively to swing outward). */
+    stage2Clamps?: THREE.Object3D[];
   };
 }
 

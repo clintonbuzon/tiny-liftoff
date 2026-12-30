@@ -114,7 +114,7 @@ export class FlightEffects {
   private splashRingMode: 'none' | 'water' | 'land' = 'none';
   private landRingElapsed = 0;
 
-  private readonly smokeCount = 280;
+  private readonly smokeCount = 380;
   private smokeParticles: PooledSmokeSprite[] = [];
   private smokePositions: Float32Array;
   private smokeSizes: Float32Array;
@@ -125,10 +125,52 @@ export class FlightEffects {
   private smokePoints: THREE.Points;
   private smokeCursor = 0;
 
-  private readonly sparkCount = 140;
+  private readonly sparkCount = 220;
   private sparkParticles: PooledSpark[] = [];
   private sparkInstanced: THREE.InstancedMesh;
   private sparkCursor = 0;
+
+  // Dynamic 3D Trajectory Tracing Ribbon (ring-buffered, zero per-frame heap allocations)
+  private readonly trailSegments = 96;
+  private readonly trailSampleDt = 1 / 48; // ~2.0 s of trail history across 96 cross-sections
+  private trailSpineX: Float32Array;
+  private trailSpineY: Float32Array;
+  private trailSpineZ: Float32Array;
+  private trailSpineHeadW: Float32Array;
+  private trailSpineTailW: Float32Array;
+  private trailSpineAlpha: Float32Array;
+  private trailHead = 0;
+  private trailCount = 0;
+  private trailSampleAccum = 0;
+  private trailFade = 0;
+  private trailPositions: Float32Array;
+  private trailUvs: Float32Array;
+  private trailAlphas: Float32Array;
+  private trailGeometry: THREE.BufferGeometry;
+  private trailMat: THREE.ShaderMaterial;
+  private trailMesh: THREE.Mesh;
+  private readonly trailTargetColorHead = new THREE.Color(0xfff1d4);
+  private readonly trailTargetColorTail = new THREE.Color(0xe8dfd2);
+
+  // Dynamic Parachute Slipstream Wind Streaks (48 pooled vertical streaks)
+  private readonly chuteWindCount = 48;
+  private chuteWindAngle: Float32Array;
+  private chuteWindRadius: Float32Array;
+  private chuteWindY: Float32Array;
+  private chuteWindLen: Float32Array;
+  private chuteWindSpeedMult: Float32Array;
+  private chuteWindPhase: Float32Array;
+  private chuteWindPositions: Float32Array;
+  private chuteWindAlphas: Float32Array;
+  private chuteWindGeometry: THREE.BufferGeometry;
+  private chuteWindMat: THREE.ShaderMaterial;
+  private chuteWindLines: THREE.LineSegments;
+  private emitAccumChuteWisp = 0;
+
+  // Cached active rocket dimensions (from RocketSpec, never hardcoded)
+  private stage1HalfHeight = 8.0;
+  private stage1Radius = 1.65;
+  private rcsToggleIndex = 0;
 
   private readonly dummy = new THREE.Object3D();
   private readonly tmpPos = new THREE.Vector3();
@@ -136,6 +178,8 @@ export class FlightEffects {
   private readonly tmpColor = new THREE.Color();
   private readonly tmpAxis = new THREE.Vector3();
   private readonly tmpQuat = new THREE.Quaternion();
+  private readonly tmpTrailPos = new THREE.Vector3();
+  private readonly tmpTrailDir = new THREE.Vector3();
   private readonly upVec = new THREE.Vector3(0, 1, 0);
 
   private readonly colorCryoGolden = new THREE.Color(0xf2e9dc);
@@ -149,6 +193,13 @@ export class FlightEffects {
   private readonly colorLandDustWarm = new THREE.Color(0xc9a87c);
   private readonly colorLandDustDark = new THREE.Color(0xa6845c);
   private readonly colorRetroDust = new THREE.Color(0xe8d4b2);
+  private readonly colorColdGas = new THREE.Color(0xdcf2ff);
+  private readonly colorColdGasBright = new THREE.Color(0xf2faff);
+  private readonly colorPyroSpark = new THREE.Color(0xffe4a8);
+  private readonly colorTeaTebGreen = new THREE.Color(0x7ef7a0);
+  private readonly colorTeaTebGold = new THREE.Color(0xfff0a8);
+  private readonly colorTeaTebSmoke = new THREE.Color(0xc4f7d4);
+  private readonly colorAirWisp = new THREE.Color(0xeef5fb);
 
   private emitAccumSmoke = 0;
   private emitAccumSpark = 0;
@@ -373,7 +424,7 @@ export class FlightEffects {
     // =========================================================================
     // 3. SPLASHDOWN WATER-SPRAY FOAM RINGS & LAND DUST SHOCKWAVE RINGS (4 staggered)
     // =========================================================================
-    const ringGeo = new THREE.RingGeometry(0.82, 1.18, 40);
+    const ringGeo = new THREE.RingGeometry(0.82, 1.18, 64);
     ringGeo.rotateX(-Math.PI / 2);
     for (let i = 0; i < 4; i++) {
       const mat = new THREE.MeshBasicMaterial({
@@ -515,6 +566,211 @@ export class FlightEffects {
       this.sparkInstanced.setColorAt(i, this.colorFlameMid);
     }
     this.root.add(this.sparkInstanced);
+
+    // =========================================================================
+    // 6. DYNAMIC 3D TRAJECTORY TRACING RIBBON (ring-buffered, zero per-frame alloc)
+    // =========================================================================
+    const segs = this.trailSegments;
+    this.trailSpineX = new Float32Array(segs);
+    this.trailSpineY = new Float32Array(segs);
+    this.trailSpineZ = new Float32Array(segs);
+    this.trailSpineHeadW = new Float32Array(segs);
+    this.trailSpineTailW = new Float32Array(segs);
+    this.trailSpineAlpha = new Float32Array(segs);
+
+    // Two orthogonal crossed strips (4 vertices per cross-section) for clean 360° orbit visibility
+    const totalTrailVerts = segs * 4;
+    this.trailPositions = new Float32Array(totalTrailVerts * 3);
+    this.trailUvs = new Float32Array(totalTrailVerts * 2);
+    this.trailAlphas = new Float32Array(totalTrailVerts);
+
+    for (let i = 0; i < segs; i++) {
+      const u = i / (segs - 1);
+      // Strip A (in-plane normal)
+      const a0 = i * 2;
+      this.trailUvs[a0 * 2] = u;
+      this.trailUvs[a0 * 2 + 1] = 0;
+      this.trailUvs[(a0 + 1) * 2] = u;
+      this.trailUvs[(a0 + 1) * 2 + 1] = 1;
+      // Strip B (orthogonal Z-normal)
+      const b0 = (segs + i) * 2;
+      this.trailUvs[b0 * 2] = u;
+      this.trailUvs[b0 * 2 + 1] = 0;
+      this.trailUvs[(b0 + 1) * 2] = u;
+      this.trailUvs[(b0 + 1) * 2 + 1] = 1;
+    }
+
+    const trailIndices = new Uint16Array((segs - 1) * 12);
+    let idxPtr = 0;
+    for (let i = 0; i < segs - 1; i++) {
+      const a = i * 2;
+      trailIndices[idxPtr++] = a;
+      trailIndices[idxPtr++] = a + 1;
+      trailIndices[idxPtr++] = a + 2;
+      trailIndices[idxPtr++] = a + 1;
+      trailIndices[idxPtr++] = a + 3;
+      trailIndices[idxPtr++] = a + 2;
+
+      const b = (segs + i) * 2;
+      trailIndices[idxPtr++] = b;
+      trailIndices[idxPtr++] = b + 1;
+      trailIndices[idxPtr++] = b + 2;
+      trailIndices[idxPtr++] = b + 1;
+      trailIndices[idxPtr++] = b + 3;
+      trailIndices[idxPtr++] = b + 2;
+    }
+
+    this.trailGeometry = new THREE.BufferGeometry();
+    const trailPosAttr = new THREE.BufferAttribute(this.trailPositions, 3);
+    trailPosAttr.setUsage(THREE.DynamicDrawUsage);
+    const trailAlphaAttr = new THREE.BufferAttribute(this.trailAlphas, 1);
+    trailAlphaAttr.setUsage(THREE.DynamicDrawUsage);
+    this.trailGeometry.setAttribute('position', trailPosAttr);
+    this.trailGeometry.setAttribute('uv', new THREE.BufferAttribute(this.trailUvs, 2));
+    this.trailGeometry.setAttribute('aAlpha', trailAlphaAttr);
+    this.trailGeometry.setIndex(new THREE.BufferAttribute(trailIndices, 1));
+
+    this.trailMat = new THREE.ShaderMaterial({
+      transparent: true,
+      depthWrite: false,
+      fog: false,
+      blending: THREE.AdditiveBlending,
+      side: THREE.DoubleSide,
+      uniforms: {
+        uTime: { value: 0 },
+        uColorHead: { value: new THREE.Color(0xfff1d4) },
+        uColorTail: { value: new THREE.Color(0xe8dfd2) },
+        uOpacity: { value: 0.48 },
+        uPulseStrength: { value: 0.1 },
+        uPulseFreq: { value: 18.0 },
+        uPulseSpeed: { value: 6.5 },
+        uDashMode: { value: 0.0 },
+        uAdditiveBoost: { value: 1.1 },
+      },
+      vertexShader: /* glsl */ `
+        attribute float aAlpha;
+        varying vec2 vUv;
+        varying float vAlpha;
+
+        void main() {
+          vUv = uv;
+          vAlpha = aAlpha;
+          gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+        }
+      `,
+      fragmentShader: /* glsl */ `
+        varying vec2 vUv;
+        varying float vAlpha;
+        uniform float uTime;
+        uniform vec3 uColorHead;
+        uniform vec3 uColorTail;
+        uniform float uOpacity;
+        uniform float uPulseStrength;
+        uniform float uPulseFreq;
+        uniform float uPulseSpeed;
+        uniform float uDashMode;
+        uniform float uAdditiveBoost;
+
+        void main() {
+          if (vAlpha <= 0.002) discard;
+          // Soft feathered edge across ribbon width
+          float distFromCenter = abs(vUv.y - 0.5) * 2.0;
+          float edgeFeather = pow(max(0.0, 1.0 - distFromCenter), mix(1.65, 2.25, uDashMode));
+
+          // Smooth head taper & long graceful tail fade
+          float headFade = smoothstep(0.0, 0.045, vUv.x);
+          float tailFade = pow(max(0.0, 1.0 - vUv.x), mix(1.32, 1.5, uDashMode));
+
+          // Animated flow wave / orbital moving light dashes (flowing backward as uv.x increases)
+          float wave = sin(vUv.x * uPulseFreq - uTime * uPulseSpeed);
+          float softPulse = 1.0 + wave * uPulseStrength;
+          float orbitDash = 0.48 + 0.52 * smoothstep(0.18, 0.92, wave);
+          float motionMod = mix(softPulse, mix(1.0, orbitDash, uPulseStrength), uDashMode);
+
+          // Crisp luminous centerline core glint
+          float coreLine = pow(max(0.0, 1.0 - distFromCenter), 4.6) * (0.24 + 0.36 * uDashMode);
+
+          vec3 col = mix(uColorHead, uColorTail, smoothstep(0.0, 0.74, vUv.x));
+          col += vec3(0.22, 0.25, 0.3) * coreLine;
+
+          float alpha = edgeFeather * headFade * tailFade * vAlpha * uOpacity * motionMod;
+          if (alpha <= 0.002) discard;
+          gl_FragColor = vec4(col * uAdditiveBoost, alpha);
+        }
+      `,
+    });
+
+    this.trailMesh = new THREE.Mesh(this.trailGeometry, this.trailMat);
+    this.trailMesh.frustumCulled = false;
+    this.trailMesh.visible = false;
+    this.root.add(this.trailMesh);
+
+    // =========================================================================
+    // 7. POOLED PARACHUTE SLIPSTREAM WIND STREAKS (48 vertical streaks in cylinder)
+    // =========================================================================
+    const windCount = this.chuteWindCount;
+    this.chuteWindAngle = new Float32Array(windCount);
+    this.chuteWindRadius = new Float32Array(windCount);
+    this.chuteWindY = new Float32Array(windCount);
+    this.chuteWindLen = new Float32Array(windCount);
+    this.chuteWindSpeedMult = new Float32Array(windCount);
+    this.chuteWindPhase = new Float32Array(windCount);
+    this.chuteWindPositions = new Float32Array(windCount * 2 * 3);
+    this.chuteWindAlphas = new Float32Array(windCount * 2);
+
+    for (let i = 0; i < windCount; i++) {
+      // Golden-angle staggered distribution around cylinder radius 3.5..16m, height -12..+26m
+      const frac = i / windCount;
+      this.chuteWindAngle[i] = i * 2.39996323 + (Math.random() - 0.5) * 0.25;
+      this.chuteWindRadius[i] = 3.5 + ((i * 19) % windCount) / windCount * 12.5;
+      this.chuteWindY[i] = -12 + frac * 38;
+      this.chuteWindLen[i] = 2.6 + Math.random() * 3.6;
+      this.chuteWindSpeedMult[i] = 0.78 + Math.random() * 0.52;
+      this.chuteWindPhase[i] = Math.random() * Math.PI * 2;
+    }
+
+    this.chuteWindGeometry = new THREE.BufferGeometry();
+    const windPosAttr = new THREE.BufferAttribute(this.chuteWindPositions, 3);
+    windPosAttr.setUsage(THREE.DynamicDrawUsage);
+    const windAlphaAttr = new THREE.BufferAttribute(this.chuteWindAlphas, 1);
+    windAlphaAttr.setUsage(THREE.DynamicDrawUsage);
+    this.chuteWindGeometry.setAttribute('position', windPosAttr);
+    this.chuteWindGeometry.setAttribute('aAlpha', windAlphaAttr);
+
+    this.chuteWindMat = new THREE.ShaderMaterial({
+      transparent: true,
+      depthWrite: false,
+      fog: false,
+      uniforms: {
+        uColor: { value: new THREE.Color(0xeef6ff) },
+        uOpacity: { value: 0.36 },
+      },
+      vertexShader: /* glsl */ `
+        attribute float aAlpha;
+        varying float vAlpha;
+
+        void main() {
+          vAlpha = aAlpha;
+          gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+        }
+      `,
+      fragmentShader: /* glsl */ `
+        varying float vAlpha;
+        uniform vec3 uColor;
+        uniform float uOpacity;
+
+        void main() {
+          float alpha = vAlpha * uOpacity;
+          if (alpha <= 0.004) discard;
+          gl_FragColor = vec4(uColor, alpha);
+        }
+      `,
+    });
+
+    this.chuteWindLines = new THREE.LineSegments(this.chuteWindGeometry, this.chuteWindMat);
+    this.chuteWindLines.frustumCulled = false;
+    this.chuteWindLines.visible = false;
+    this.root.add(this.chuteWindLines);
   }
 
   private spawnSmoke(
@@ -592,6 +848,189 @@ export class FlightEffects {
       }
       this.tmpPos.add(rocketWorldPos);
       this.spawnSpark(this.tmpPos, this.tmpVel, 0.35 + Math.random() * 0.25, 0.55, 0.05, this.colorFlameHot);
+    }
+  }
+
+  /**
+   * Dramatic stage separation burst:
+   * - 8 radial cold-gas nitrogen jets (32 wispy bright white-blue vapor sprites)
+   * - 28 glowing amber-white pyro-bolt sparks
+   * - Expanding interstage ring cloud
+   */
+  public triggerStageSepBurst(
+    rocketWorldPos: THREE.Vector3,
+    rocketQuat?: THREE.Quaternion,
+    isOrbit = false
+  ): void {
+    const ringRadius = this.stage1Radius * 0.96;
+    const speedScale = isOrbit ? 1.28 : 1.0;
+
+    // 1. 8 radial cold-gas nitrogen separation jets (4 staggered sprites per jet = 32 sprites)
+    for (let jet = 0; jet < 8; jet++) {
+      const a = (jet / 8) * Math.PI * 2;
+      const ca = Math.cos(a);
+      const sa = Math.sin(a);
+      for (let k = 0; k < 4; k++) {
+        const frac = k / 3;
+        const r = ringRadius + frac * 0.75;
+        const jetSpeed = (9.5 + frac * 14.5 + Math.random() * 3.0) * speedScale;
+        const spreadA = a + (Math.random() - 0.5) * 0.1;
+        this.tmpPos.set(ca * r, 0.12 + (Math.random() - 0.5) * 0.22, sa * r);
+        this.tmpVel.set(
+          Math.cos(spreadA) * jetSpeed,
+          (Math.random() - 0.5) * 2.2 - 1.2 * frac,
+          Math.sin(spreadA) * jetSpeed
+        );
+        if (rocketQuat) {
+          this.tmpPos.applyQuaternion(rocketQuat);
+          this.tmpVel.applyQuaternion(rocketQuat);
+        }
+        this.tmpPos.add(rocketWorldPos);
+        this.spawnSmoke(
+          this.tmpPos,
+          this.tmpVel,
+          (isOrbit ? 0.95 : 0.78) + Math.random() * 0.38,
+          1.4 + frac * 0.9,
+          (isOrbit ? 7.6 : 6.2) + frac * 3.4,
+          0.66 - frac * 0.12,
+          k % 2 === 0 ? this.colorColdGasBright : this.colorColdGas
+        );
+      }
+    }
+
+    // 2. Dramatic expanding interstage ring cloud (18 sprites)
+    for (let i = 0; i < 18; i++) {
+      const a = (i / 18) * Math.PI * 2 + (Math.random() - 0.5) * 0.12;
+      const spd = (3.8 + Math.random() * 4.5) * speedScale;
+      this.tmpPos.set(Math.cos(a) * ringRadius, 0.08, Math.sin(a) * ringRadius);
+      this.tmpVel.set(Math.cos(a) * spd, -1.8 + (Math.random() - 0.5) * 2.6, Math.sin(a) * spd);
+      if (rocketQuat) {
+        this.tmpPos.applyQuaternion(rocketQuat);
+        this.tmpVel.applyQuaternion(rocketQuat);
+      }
+      this.tmpPos.add(rocketWorldPos);
+      this.spawnSmoke(
+        this.tmpPos,
+        this.tmpVel,
+        1.05 + Math.random() * 0.48,
+        2.4,
+        isOrbit ? 10.5 : 8.6,
+        0.54,
+        i % 3 === 0 ? this.colorCryoGolden : this.colorColdGas
+      );
+    }
+
+    // 3. 28 glowing amber-white pyro-bolt sparks bursting crisply from the separation ring
+    for (let i = 0; i < 28; i++) {
+      const a = (i / 28) * Math.PI * 2 + (Math.random() - 0.5) * 0.22;
+      const spd = (10.0 + Math.random() * 14.0) * speedScale;
+      this.tmpPos.set(
+        Math.cos(a) * (ringRadius + 0.05),
+        0.1 + (Math.random() - 0.5) * 0.25,
+        Math.sin(a) * (ringRadius + 0.05)
+      );
+      this.tmpVel.set(Math.cos(a) * spd, (Math.random() - 0.5) * 7.5 - 1.5, Math.sin(a) * spd);
+      if (rocketQuat) {
+        this.tmpPos.applyQuaternion(rocketQuat);
+        this.tmpVel.applyQuaternion(rocketQuat);
+      }
+      this.tmpPos.add(rocketWorldPos);
+      this.spawnSpark(
+        this.tmpPos,
+        this.tmpVel,
+        0.34 + Math.random() * 0.34,
+        0.58 + Math.random() * 0.28,
+        0.05,
+        i % 3 === 0 ? this.colorFlameHot : i % 3 === 1 ? this.colorPyroSpark : this.colorFlameMid
+      );
+    }
+  }
+
+  /**
+   * Authentic emerald-gold TEA-TEB hypergolic igniter flash directly inside/below Stage 2's vacuum bell.
+   */
+  public triggerStage2IgniterFlash(rocketWorldPos: THREE.Vector3, rocketQuat?: THREE.Quaternion): void {
+    // 1. 24 luminous emerald-gold (#7ef7a0 / #fff0a8) hypergolic sparks shooting out of the vacuum bell
+    for (let i = 0; i < 24; i++) {
+      const a = (i / 24) * Math.PI * 2 + (Math.random() - 0.5) * 0.28;
+      const r = 0.15 + Math.random() * 0.72;
+      const outSpd = 2.8 + Math.random() * 7.2;
+      const downSpd = -(16.0 + Math.random() * 20.0);
+      this.tmpPos.set(Math.cos(a) * r, -0.35 - Math.random() * 0.9, Math.sin(a) * r);
+      this.tmpVel.set(Math.cos(a) * outSpd, downSpd, Math.sin(a) * outSpd);
+      if (rocketQuat) {
+        this.tmpPos.applyQuaternion(rocketQuat);
+        this.tmpVel.applyQuaternion(rocketQuat);
+      }
+      this.tmpPos.add(rocketWorldPos);
+      this.spawnSpark(
+        this.tmpPos,
+        this.tmpVel,
+        0.3 + Math.random() * 0.28,
+        0.72 + Math.random() * 0.34,
+        0.08,
+        i % 2 === 0 ? this.colorTeaTebGreen : this.colorTeaTebGold
+      );
+    }
+
+    // 2. Wispy emerald-gold ignition smoke burst billowing below the vacuum nozzle
+    for (let i = 0; i < 16; i++) {
+      const a = (i / 16) * Math.PI * 2 + (Math.random() - 0.5) * 0.22;
+      const r = 0.2 + Math.random() * 0.75;
+      const outSpd = 3.5 + Math.random() * 6.5;
+      const downSpd = -(10.0 + Math.random() * 14.0);
+      this.tmpPos.set(Math.cos(a) * r, -0.55 - Math.random() * 1.1, Math.sin(a) * r);
+      this.tmpVel.set(Math.cos(a) * outSpd, downSpd, Math.sin(a) * outSpd);
+      if (rocketQuat) {
+        this.tmpPos.applyQuaternion(rocketQuat);
+        this.tmpVel.applyQuaternion(rocketQuat);
+      }
+      this.tmpPos.add(rocketWorldPos);
+      this.spawnSmoke(
+        this.tmpPos,
+        this.tmpVel,
+        0.62 + Math.random() * 0.36,
+        2.0,
+        7.8,
+        0.64,
+        i % 3 === 0 ? this.colorTeaTebGold : i % 3 === 1 ? this.colorTeaTebGreen : this.colorTeaTebSmoke
+      );
+    }
+  }
+
+  /**
+   * Emits crisp white cold-gas nitrogen RCS thruster puffs from the upper rim of the tumbling detached Stage 1 booster.
+   */
+  public emitDetachedBoosterRcs(worldPos: THREE.Vector3, worldQuat: THREE.Quaternion): void {
+    const rimY = this.stage1HalfHeight * 0.9;
+    const rimR = this.stage1Radius * 1.04;
+    // Alternate between two orthogonal opposing pairs on the upper interstage rim
+    const baseAngle = (this.rcsToggleIndex++ % 2) * (Math.PI * 0.5);
+
+    for (let port = 0; port < 2; port++) {
+      const a = baseAngle + port * Math.PI;
+      const ca = Math.cos(a);
+      const sa = Math.sin(a);
+      for (let k = 0; k < 2; k++) {
+        const speed = 11.5 + k * 6.5 + Math.random() * 3.0;
+        this.tmpPos.set(ca * (rimR + k * 0.28), rimY + (Math.random() - 0.5) * 0.2, sa * (rimR + k * 0.28));
+        this.tmpVel.set(
+          ca * speed + (Math.random() - 0.5) * 1.2,
+          (Math.random() - 0.5) * 1.6,
+          sa * speed + (Math.random() - 0.5) * 1.2
+        );
+        this.tmpPos.applyQuaternion(worldQuat).add(worldPos);
+        this.tmpVel.applyQuaternion(worldQuat);
+        this.spawnSmoke(
+          this.tmpPos,
+          this.tmpVel,
+          0.42 + Math.random() * 0.24,
+          0.95 + k * 0.45,
+          3.4 + k * 1.4,
+          0.62 - k * 0.14,
+          k === 0 ? this.colorColdGasBright : this.colorColdGas
+        );
+      }
     }
   }
 
@@ -794,6 +1233,22 @@ export class FlightEffects {
       this.sparkInstanced.setMatrixAt(i, this.dummy.matrix);
     }
     this.sparkInstanced.instanceMatrix.needsUpdate = true;
+    this.resetTrajectoryRibbon();
+    this.chuteWindLines.visible = false;
+    this.emitAccumSmoke = 0;
+    this.emitAccumSpark = 0;
+    this.emitAccumCryo = 0;
+    this.emitAccumChuteWisp = 0;
+  }
+
+  private resetTrajectoryRibbon(): void {
+    this.trailHead = 0;
+    this.trailCount = 0;
+    this.trailSampleAccum = 0;
+    this.trailFade = 0;
+    this.trailMesh.visible = false;
+    this.trailAlphas.fill(0);
+    this.trailGeometry.attributes.aAlpha.needsUpdate = true;
   }
 
   public update(
@@ -809,6 +1264,9 @@ export class FlightEffects {
       isStage2: boolean;
       rocketWorldPos: THREE.Vector3;
       rocketQuat: THREE.Quaternion;
+      verticalSpeedMps?: number;
+      horizontalSpeedMps?: number;
+      pitchRad?: number;
       spec: RocketSpec;
     }
   ): void {
@@ -822,8 +1280,33 @@ export class FlightEffects {
       isStage2,
       rocketWorldPos,
       rocketQuat,
+      verticalSpeedMps,
+      horizontalSpeedMps,
+      pitchRad,
+      spec,
     } = params;
+    const safeDt = Math.min(Math.max(dt, 0), 0.05);
+    this.stage1HalfHeight = spec.stages[0].heightM * 0.5;
+    this.stage1Radius = spec.stages[0].radiusM;
     const vacuumFactor = THREE.MathUtils.clamp((altitudeMeters - 22_000) / 55_000, 0, 1);
+
+    // 0. Dynamic 3D trajectory tracing ribbon & parachute slipstream wind streaks
+    this.updateTrajectoryRibbon(
+      safeDt,
+      timeSec,
+      phase,
+      throttle,
+      altitudeMeters,
+      reentryHeat,
+      activePlumeY,
+      rocketWorldPos,
+      rocketQuat,
+      verticalSpeedMps,
+      horizontalSpeedMps,
+      pitchRad,
+      spec
+    );
+    this.updateChuteWind(safeDt, timeSec, phase, altitudeMeters, verticalSpeedMps);
 
     // 1. Multi-layer volumetric rocket fire (attached in rocket local frame so it tilts sideways seamlessly!)
     const showPlume =
@@ -1141,6 +1624,487 @@ export class FlightEffects {
     this.sparkInstanced.instanceMatrix.needsUpdate = true;
     if (this.sparkInstanced.instanceColor) {
       this.sparkInstanced.instanceColor.needsUpdate = true;
+    }
+  }
+
+  private updateTrajectoryRibbon(
+    dt: number,
+    timeSec: number,
+    phase: FlightPhase,
+    throttle: number,
+    altitudeMeters: number,
+    reentryHeat: number,
+    activePlumeY: number,
+    rocketWorldPos: THREE.Vector3,
+    rocketQuat: THREE.Quaternion,
+    verticalSpeedMps: number | undefined,
+    horizontalSpeedMps: number | undefined,
+    pitchRad: number | undefined,
+    spec: RocketSpec
+  ): void {
+    if (phase === 'PAD_IDLE' || phase === 'COUNTDOWN') {
+      if (this.trailCount > 0 || this.trailMesh.visible) {
+        this.resetTrajectoryRibbon();
+      }
+      return;
+    }
+
+    if (phase === 'CHUTE_DESCENT' || phase === 'LANDED') {
+      if (!this.trailMesh.visible) return;
+      this.trailFade = Math.max(0, this.trailFade - dt * 3.6);
+      this.trailMat.uniforms.uTime.value = timeSec;
+      this.trailMat.uniforms.uOpacity.value *= Math.max(0, 1 - dt * 4.5);
+      if (this.trailFade <= 0.004 || this.trailMat.uniforms.uOpacity.value <= 0.003) {
+        this.resetTrajectoryRibbon();
+      }
+      return;
+    }
+
+    // Active ribbon phases: STAGE1_ASCENT, STAGE2_ASCENT, ORBIT, REENTRY_DESCENT
+    const isAscent = phase === 'STAGE1_ASCENT' || phase === 'STAGE2_ASCENT';
+    const isOrbit = phase === 'ORBIT';
+    const isReentry = phase === 'REENTRY_DESCENT';
+
+    const hasVel = verticalSpeedMps !== undefined || horizontalSpeedMps !== undefined;
+    const rawVx = horizontalSpeedMps ?? 0;
+    const rawVy = verticalSpeedMps ?? 0;
+    const rawSpeed = Math.hypot(rawVx, rawVy);
+
+    // 1. Velocity direction (dirX, dirY) & clamped visual advection speed
+    let dirX = 0;
+    let dirY = 1;
+    let visSpeed = 160;
+
+    if (isAscent) {
+      if (hasVel && rawSpeed > 1.0) {
+        dirX = rawVx / rawSpeed;
+        dirY = rawVy / rawSpeed;
+      } else if (pitchRad !== undefined) {
+        dirX = Math.sin(pitchRad);
+        dirY = Math.cos(pitchRad);
+      } else {
+        this.tmpTrailDir.set(0, 1, 0).applyQuaternion(rocketQuat);
+        const len2 = Math.hypot(this.tmpTrailDir.x, this.tmpTrailDir.y);
+        if (len2 > 1e-4) {
+          dirX = this.tmpTrailDir.x / len2;
+          dirY = this.tmpTrailDir.y / len2;
+        }
+      }
+
+      if (hasVel) {
+        // Match real speed right off the pad, then smoothly compress to 150..235 m/s (~300..470 m ribbon)
+        if (rawSpeed < 150) {
+          visSpeed = rawSpeed;
+        } else {
+          visSpeed = 150 + 85 * THREE.MathUtils.clamp((rawSpeed - 150) / 4_500, 0, 1);
+        }
+      } else {
+        visSpeed =
+          altitudeMeters < 100
+            ? Math.max(12, altitudeMeters * 1.8)
+            : THREE.MathUtils.lerp(155, 235, THREE.MathUtils.clamp(altitudeMeters / 80_000, 0, 1));
+      }
+    } else if (isOrbit) {
+      if (hasVel && rawSpeed > 1.0) {
+        dirX = rawVx / rawSpeed;
+        dirY = rawVy / rawSpeed;
+      } else {
+        dirX = 1;
+        dirY = 0;
+      }
+      // ~70 m/s * 2.0 s history = ~140 m minimal sleek orbital trace behind capsule
+      visSpeed = 70;
+    } else if (isReentry) {
+      if (hasVel && rawSpeed > 1.0) {
+        dirX = rawVx / rawSpeed;
+        dirY = rawVy / rawSpeed;
+      } else {
+        // Capsule heat shield (-Y local) faces directly into the entry velocity vector
+        this.tmpTrailDir.set(0, -1, 0).applyQuaternion(rocketQuat);
+        const len2 = Math.hypot(this.tmpTrailDir.x, this.tmpTrailDir.y);
+        if (len2 > 1e-4) {
+          dirX = this.tmpTrailDir.x / len2;
+          dirY = this.tmpTrailDir.y / len2;
+        } else {
+          dirX = 0.5;
+          dirY = -0.866;
+        }
+      }
+      visSpeed = 135 + 45 * reentryHeat;
+    }
+
+    // 2. Emitter world position, cross-section width profile, and phase shader targets
+    let headW = 2.6;
+    let tailW = 10.0;
+    let emitAlpha = 1.0;
+    let targetOpacity = 0.48;
+    let targetPulseStrength = 0.1;
+    let targetPulseFreq = 18.0;
+    let targetPulseSpeed = 6.5;
+    let targetDashMode = 0.0;
+    let targetBoost = 1.08;
+
+    if (isAscent) {
+      this.tmpTrailPos.set(0, activePlumeY - 2.2, 0).applyQuaternion(rocketQuat).add(rocketWorldPos);
+
+      // Smoothly transition from atmospheric sunlit smoke contrail (<40 km) to pearlescent space trace (>=40 km)
+      const spaceBlend = THREE.MathUtils.smoothstep(altitudeMeters, 32_000, 48_000);
+      headW = THREE.MathUtils.lerp(2.6, 2.2, spaceBlend);
+      tailW = THREE.MathUtils.lerp(10.0, 5.5, spaceBlend);
+      targetOpacity = THREE.MathUtils.lerp(0.48, 0.42, spaceBlend);
+
+      // Warm sunlit white-amber (#fff1d4 -> #e8dfd2) blending to luminous pearlescent silver-gold (#ffedc2 -> #cde0ff)
+      this.trailTargetColorHead.setRGB(
+        THREE.MathUtils.lerp(1.0, 1.0, spaceBlend),
+        THREE.MathUtils.lerp(0.945, 0.93, spaceBlend),
+        THREE.MathUtils.lerp(0.83, 0.76, spaceBlend)
+      );
+      this.trailTargetColorTail.setRGB(
+        THREE.MathUtils.lerp(0.91, 0.8, spaceBlend),
+        THREE.MathUtils.lerp(0.875, 0.88, spaceBlend),
+        THREE.MathUtils.lerp(0.825, 1.0, spaceBlend)
+      );
+
+      targetPulseStrength = THREE.MathUtils.lerp(0.08, 0.28, spaceBlend);
+      targetPulseFreq = 18.0;
+      targetPulseSpeed = 7.0;
+      targetDashMode = 0.0;
+      targetBoost = THREE.MathUtils.lerp(1.06, 1.28, spaceBlend);
+
+      // Soften slightly during brief Stage 2 separation coast & ramp smoothly right above pad
+      if (throttle < 0.05) {
+        emitAlpha *= 0.28;
+        headW *= 0.65;
+      }
+      if (altitudeMeters < 22) {
+        emitAlpha *= THREE.MathUtils.clamp((altitudeMeters - 2) / 20, 0, 1);
+      }
+    } else if (isOrbit) {
+      // Anchor behind capsule COM along -velDir so slow capsule roll never wobbles the orbital trace
+      const capsuleHalfH = spec.stages[2].heightM * 0.48;
+      this.tmpTrailPos.set(0, capsuleHalfH, 0).applyQuaternion(rocketQuat).add(rocketWorldPos);
+      this.tmpTrailPos.x -= dirX * 2.1;
+      this.tmpTrailPos.y -= dirY * 2.1;
+
+      headW = 0.55;
+      tailW = 1.1;
+      emitAlpha = 1.0;
+      targetOpacity = 0.28;
+      this.trailTargetColorHead.setHex(0xd8eeff);
+      this.trailTargetColorTail.setHex(0xa8d4ff);
+      targetPulseStrength = 0.64;
+      targetPulseFreq = 26.0;
+      targetPulseSpeed = 7.5;
+      targetDashMode = 1.0;
+      targetBoost = 1.32;
+    } else if (isReentry) {
+      const capsuleHalfH = spec.stages[2].heightM * 0.48;
+      this.tmpTrailPos.set(0, capsuleHalfH, 0).applyQuaternion(rocketQuat).add(rocketWorldPos);
+      this.tmpTrailPos.x -= dirX * 1.9;
+      this.tmpTrailPos.y -= dirY * 1.9;
+
+      headW = THREE.MathUtils.lerp(1.1, 2.5, reentryHeat);
+      tailW = THREE.MathUtils.lerp(2.8, 6.4, reentryHeat);
+      emitAlpha = THREE.MathUtils.lerp(0.38, 1.0, Math.max(0.12, reentryHeat));
+      targetOpacity = THREE.MathUtils.lerp(0.2, 0.58, reentryHeat);
+      this.trailTargetColorHead.setHex(0xffe8a6);
+      this.trailTargetColorTail.setHex(0xff6a18);
+      targetPulseStrength = 0.34;
+      targetPulseFreq = 20.0;
+      targetPulseSpeed = 16.0;
+      targetDashMode = 0.0;
+      targetBoost = 1.55;
+    }
+
+    // 3. Smoothly blend shader uniforms for seamless transitions across flight phases
+    const uBlend = Math.min(1, dt * 4.8);
+    this.trailFade = Math.min(1, this.trailFade + dt * 3.0);
+    this.trailMat.uniforms.uTime.value = timeSec;
+    (this.trailMat.uniforms.uColorHead.value as THREE.Color).lerp(this.trailTargetColorHead, uBlend);
+    (this.trailMat.uniforms.uColorTail.value as THREE.Color).lerp(this.trailTargetColorTail, uBlend);
+    this.trailMat.uniforms.uOpacity.value = THREE.MathUtils.lerp(
+      this.trailMat.uniforms.uOpacity.value as number,
+      targetOpacity * this.trailFade,
+      uBlend
+    );
+    this.trailMat.uniforms.uPulseStrength.value = THREE.MathUtils.lerp(
+      this.trailMat.uniforms.uPulseStrength.value as number,
+      targetPulseStrength,
+      uBlend
+    );
+    this.trailMat.uniforms.uPulseFreq.value = THREE.MathUtils.lerp(
+      this.trailMat.uniforms.uPulseFreq.value as number,
+      targetPulseFreq,
+      uBlend
+    );
+    this.trailMat.uniforms.uPulseSpeed.value = THREE.MathUtils.lerp(
+      this.trailMat.uniforms.uPulseSpeed.value as number,
+      targetPulseSpeed,
+      uBlend
+    );
+    this.trailMat.uniforms.uDashMode.value = THREE.MathUtils.lerp(
+      this.trailMat.uniforms.uDashMode.value as number,
+      targetDashMode,
+      uBlend
+    );
+    this.trailMat.uniforms.uAdditiveBoost.value = THREE.MathUtils.lerp(
+      this.trailMat.uniforms.uAdditiveBoost.value as number,
+      targetBoost,
+      uBlend
+    );
+
+    // 4. Advect all active ring-buffered spine points backward by (-vx_vis * dt, -vy_vis * dt, 0)
+    const segs = this.trailSegments;
+    const advX = dirX * visSpeed * dt;
+    const advY = dirY * visSpeed * dt;
+    const clampPadFloor = altitudeMeters < 600;
+    const floorY = -altitudeMeters + 0.5;
+
+    for (let i = 0; i < this.trailCount; i++) {
+      const idx = (this.trailHead + i) % segs;
+      this.trailSpineX[idx] -= advX;
+      let ny = this.trailSpineY[idx] - advY;
+      if (clampPadFloor && ny < floorY) {
+        ny = floorY;
+      }
+      this.trailSpineY[idx] = ny;
+    }
+
+    // 5. Fixed-interval sampling into the ring buffer + live head lock (frame-rate independent length!)
+    if (this.trailCount === 0) {
+      this.trailHead = 0;
+      this.trailCount = 1;
+      this.trailSampleAccum = 0;
+      this.trailSpineX[0] = this.tmpTrailPos.x;
+      this.trailSpineY[0] = this.tmpTrailPos.y;
+      this.trailSpineZ[0] = this.tmpTrailPos.z;
+      this.trailSpineHeadW[0] = headW;
+      this.trailSpineTailW[0] = tailW;
+      this.trailSpineAlpha[0] = emitAlpha;
+    } else {
+      this.trailSampleAccum += dt;
+      let steps = 0;
+      while (this.trailSampleAccum >= this.trailSampleDt && steps < 4) {
+        this.trailSampleAccum -= this.trailSampleDt;
+        steps++;
+        this.trailHead = (this.trailHead - 1 + segs) % segs;
+        this.trailSpineX[this.trailHead] = this.tmpTrailPos.x;
+        this.trailSpineY[this.trailHead] = this.tmpTrailPos.y;
+        this.trailSpineZ[this.trailHead] = this.tmpTrailPos.z;
+        this.trailSpineHeadW[this.trailHead] = headW;
+        this.trailSpineTailW[this.trailHead] = tailW;
+        this.trailSpineAlpha[this.trailHead] = emitAlpha;
+        if (this.trailCount < segs) {
+          this.trailCount++;
+        }
+      }
+      // Keep newest head vertex glued smoothly to emitter every single frame
+      this.trailSpineX[this.trailHead] = this.tmpTrailPos.x;
+      this.trailSpineY[this.trailHead] = this.tmpTrailPos.y;
+      this.trailSpineZ[this.trailHead] = this.tmpTrailPos.z;
+      this.trailSpineHeadW[this.trailHead] = headW;
+      this.trailSpineTailW[this.trailHead] = tailW;
+      this.trailSpineAlpha[this.trailHead] = emitAlpha;
+    }
+
+    if (this.trailCount < 2) {
+      this.trailMesh.visible = false;
+      return;
+    }
+
+    this.trailMesh.visible = true;
+
+    // 6. Rebuild crossed-strip ribbon geometry in-place (zero allocations)
+    const lastValid = this.trailCount - 1;
+    for (let i = 0; i < segs; i++) {
+      const clampedI = i <= lastValid ? i : lastValid;
+      const idx = (this.trailHead + clampedI) % segs;
+      const px = this.trailSpineX[idx];
+      const py = this.trailSpineY[idx];
+      const pz = this.trailSpineZ[idx];
+
+      // Spine tangent pointing toward tail
+      let tx = -dirX;
+      let ty = -dirY;
+      let tz = 0;
+      if (clampedI < lastValid) {
+        const nextIdx = (this.trailHead + clampedI + 1) % segs;
+        tx = this.trailSpineX[nextIdx] - px;
+        ty = this.trailSpineY[nextIdx] - py;
+        tz = this.trailSpineZ[nextIdx] - pz;
+      } else if (clampedI > 0) {
+        const prevIdx = (this.trailHead + clampedI - 1) % segs;
+        tx = px - this.trailSpineX[prevIdx];
+        ty = py - this.trailSpineY[prevIdx];
+        tz = pz - this.trailSpineZ[prevIdx];
+      }
+      const tLen = Math.hypot(tx, ty, tz);
+      if (tLen > 1e-5) {
+        tx /= tLen;
+        ty /= tLen;
+        tz /= tLen;
+      } else {
+        tx = -dirX;
+        ty = -dirY;
+        tz = 0;
+      }
+
+      // Basis vector U in XY plane perpendicular to tangent
+      let ux = -ty;
+      let uy = tx;
+      const uLen = Math.hypot(ux, uy);
+      if (uLen > 1e-5) {
+        ux /= uLen;
+        uy /= uLen;
+      } else {
+        ux = 1;
+        uy = 0;
+      }
+
+      // Orthogonal basis vector V = T x U (spans Z depth for 360° camera orbit visibility)
+      let vx = -tz * uy;
+      let vy = tz * ux;
+      let vz = tx * uy - ty * ux;
+      const vLen = Math.hypot(vx, vy, vz);
+      if (vLen > 1e-5) {
+        vx /= vLen;
+        vy /= vLen;
+        vz /= vLen;
+      } else {
+        vx = 0;
+        vy = 0;
+        vz = 1;
+      }
+
+      const ageFrac = i / (segs - 1);
+      const width = THREE.MathUtils.lerp(
+        this.trailSpineHeadW[idx],
+        this.trailSpineTailW[idx],
+        Math.pow(ageFrac, 0.78)
+      );
+      const hw = width * 0.5;
+      const alpha = i <= lastValid ? this.trailSpineAlpha[idx] : 0;
+
+      // Strip A vertices
+      const a0 = i * 2;
+      const a0p = a0 * 3;
+      this.trailPositions[a0p] = px - ux * hw;
+      this.trailPositions[a0p + 1] = py - uy * hw;
+      this.trailPositions[a0p + 2] = pz;
+      this.trailPositions[a0p + 3] = px + ux * hw;
+      this.trailPositions[a0p + 4] = py + uy * hw;
+      this.trailPositions[a0p + 5] = pz;
+      this.trailAlphas[a0] = alpha;
+      this.trailAlphas[a0 + 1] = alpha;
+
+      // Strip B vertices
+      const b0 = (segs + i) * 2;
+      const b0p = b0 * 3;
+      this.trailPositions[b0p] = px - vx * hw;
+      this.trailPositions[b0p + 1] = py - vy * hw;
+      this.trailPositions[b0p + 2] = pz - vz * hw;
+      this.trailPositions[b0p + 3] = px + vx * hw;
+      this.trailPositions[b0p + 4] = py + vy * hw;
+      this.trailPositions[b0p + 5] = pz + vz * hw;
+      this.trailAlphas[b0] = alpha;
+      this.trailAlphas[b0 + 1] = alpha;
+    }
+
+    this.trailGeometry.attributes.position.needsUpdate = true;
+    this.trailGeometry.attributes.aAlpha.needsUpdate = true;
+  }
+
+  private updateChuteWind(
+    dt: number,
+    timeSec: number,
+    phase: FlightPhase,
+    altitudeMeters: number,
+    verticalSpeedMps: number | undefined
+  ): void {
+    if (phase !== 'CHUTE_DESCENT') {
+      this.chuteWindLines.visible = false;
+      return;
+    }
+
+    // Fade out cleanly right before splashdown / touchdown (altitudeMeters < 12)
+    const altFade = THREE.MathUtils.clamp((altitudeMeters - 2) / 10, 0, 1);
+    if (altFade <= 0.01) {
+      this.chuteWindLines.visible = false;
+      return;
+    }
+
+    this.chuteWindLines.visible = true;
+
+    const absVy = Math.abs(verticalSpeedMps ?? 28);
+    // Proportional visual scroll speed clamped cleanly to 14..45 m/s
+    const baseScroll = THREE.MathUtils.clamp(14 + (absVy - 14) * 0.52, 14, 45);
+    const speedNorm = THREE.MathUtils.clamp((baseScroll - 14) / 31, 0, 1);
+    const globalSwayX = Math.sin(timeSec * 0.72) * 0.52;
+    const globalSwayZ = Math.cos(timeSec * 0.58) * 0.36;
+
+    const count = this.chuteWindCount;
+    for (let i = 0; i < count; i++) {
+      let y = this.chuteWindY[i] + baseScroll * this.chuteWindSpeedMult[i] * dt;
+      if (y > 26) {
+        y = -12 + ((y - 26) % 38);
+      }
+      this.chuteWindY[i] = y;
+
+      const angle = this.chuteWindAngle[i];
+      const r = this.chuteWindRadius[i];
+      const ph = this.chuteWindPhase[i];
+      const swayX = globalSwayX + Math.sin(timeSec * 1.65 + ph) * 0.65;
+      const swayZ = globalSwayZ + Math.cos(timeSec * 1.35 + ph) * 0.45;
+
+      const x = Math.cos(angle) * r + swayX;
+      const z = Math.sin(angle) * r + swayZ;
+      const len = this.chuteWindLen[i] * (0.72 + 0.58 * speedNorm);
+
+      // Smooth fade at bottom (-12..-5) and top (+19..+26) so wrapping never pops
+      const edgeFade =
+        THREE.MathUtils.smoothstep(y, -12, -5) * (1 - THREE.MathUtils.smoothstep(y, 19, 26));
+
+      const v0 = i * 2;
+      const p0 = v0 * 3;
+      this.chuteWindPositions[p0] = x - swayX * 0.16;
+      this.chuteWindPositions[p0 + 1] = y - len;
+      this.chuteWindPositions[p0 + 2] = z - swayZ * 0.16;
+
+      this.chuteWindPositions[p0 + 3] = x;
+      this.chuteWindPositions[p0 + 4] = y;
+      this.chuteWindPositions[p0 + 5] = z;
+
+      this.chuteWindAlphas[v0] = 0.06 * edgeFade;
+      this.chuteWindAlphas[v0 + 1] = 0.92 * edgeFade;
+    }
+
+    this.chuteWindMat.uniforms.uOpacity.value = (0.24 + 0.22 * speedNorm) * altFade;
+    this.chuteWindGeometry.attributes.position.needsUpdate = true;
+    this.chuteWindGeometry.attributes.aAlpha.needsUpdate = true;
+
+    // Subtle upward-drifting atmospheric cloud / air wisps around the parachutes while altitude > 60 m
+    if (altitudeMeters > 60) {
+      this.emitAccumChuteWisp += dt * (9 + 6 * speedNorm);
+      while (this.emitAccumChuteWisp >= 1) {
+        this.emitAccumChuteWisp -= 1;
+        const a = Math.random() * Math.PI * 2;
+        const r = 5.5 + Math.random() * 12.5;
+        this.tmpPos.set(Math.cos(a) * r, -10 + Math.random() * 11, Math.sin(a) * r);
+        this.tmpVel.set(
+          globalSwayX * 2.2 + (Math.random() - 0.5) * 2.2,
+          baseScroll * (0.68 + Math.random() * 0.36),
+          globalSwayZ * 2.2 + (Math.random() - 0.5) * 2.2
+        );
+        this.spawnSmoke(
+          this.tmpPos,
+          this.tmpVel,
+          1.35 + Math.random() * 0.75,
+          3.2,
+          11.2,
+          0.22,
+          this.colorAirWisp
+        );
+      }
     }
   }
 }

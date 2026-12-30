@@ -300,12 +300,12 @@ function buildEngineBell(
   height: number,
   exteriorMat: THREE.Material,
   glowMat: THREE.MeshStandardMaterial,
-  radialSegments = 22
+  radialSegments = 40
 ): THREE.Group {
   const bellGroup = new THREE.Group();
 
   const points: THREE.Vector2[] = [];
-  const steps = 10;
+  const steps = 14;
   for (let i = 0; i <= steps; i++) {
     const t = i / steps;
     const y = t * height;
@@ -333,7 +333,7 @@ function buildEngineBell(
   // Cooling manifold bands
   for (const frac of [0.06, 0.38]) {
     const r = THREE.MathUtils.lerp(exitRadius, throatRadius, frac * 0.85);
-    const rimGeo = new THREE.TorusGeometry(r * 1.005, exitRadius * 0.035, 8, radialSegments);
+    const rimGeo = new THREE.TorusGeometry(r * 1.005, exitRadius * 0.035, 12, radialSegments);
     const rimMesh = new THREE.Mesh(rimGeo, exteriorMat);
     rimMesh.rotation.x = Math.PI / 2;
     rimMesh.position.y = height * frac;
@@ -341,6 +341,54 @@ function buildEngineBell(
   }
 
   return bellGroup;
+}
+
+/**
+ * Builds a single articulated metallic separation clamp latch pivoted at local (0, 0, 0).
+ * Mounted at (+flangeRadius, y, 0) inside an azimuth-rotated mount group so rotating
+ * clampPivot.rotation.z negatively (e.g. 0 -> -1.35 rad) swings the latch arm cleanly outward.
+ */
+function buildSeparationClamp(
+  armMat: THREE.Material,
+  hingeMat: THREE.Material,
+  scale = 1.0
+): THREE.Group {
+  const pivot = new THREE.Group();
+
+  // Hinge knuckle pin along local Z (tangent to hull circumference)
+  const knuckle = new THREE.Mesh(
+    new THREE.CylinderGeometry(0.052 * scale, 0.052 * scale, 0.24 * scale, 16),
+    hingeMat
+  );
+  knuckle.rotation.x = Math.PI / 2;
+  pivot.add(knuckle);
+
+  // Main articulated brushed-titanium clamp arm bridging upward across the stage seam
+  const arm = new THREE.Mesh(
+    new THREE.BoxGeometry(0.075 * scale, 0.44 * scale, 0.16 * scale),
+    armMat
+  );
+  arm.position.set(0.042 * scale, 0.20 * scale, 0);
+  arm.castShadow = true;
+  pivot.add(arm);
+
+  // Structural stiffening rib on outer face catching golden-hour specular light
+  const rib = new THREE.Mesh(
+    new THREE.BoxGeometry(0.035 * scale, 0.34 * scale, 0.065 * scale),
+    hingeMat
+  );
+  rib.position.set(0.088 * scale, 0.18 * scale, 0);
+  pivot.add(rib);
+
+  // Upper locking jaw gripping the mating stage flange when closed
+  const jaw = new THREE.Mesh(
+    new THREE.BoxGeometry(0.145 * scale, 0.085 * scale, 0.18 * scale),
+    hingeMat
+  );
+  jaw.position.set(0.005 * scale, 0.41 * scale, 0);
+  pivot.add(jaw);
+
+  return pivot;
 }
 
 const STAGE1_ENGINE_OFFSETS: ReadonlyArray<{ x: number; z: number; scale: number }> = [
@@ -470,37 +518,132 @@ export const aurora3Spec: RocketSpec = {
 
     const stage1NozzleGlow: THREE.MeshStandardMaterial[] = [];
     const stage2NozzleGlow: THREE.MeshStandardMaterial[] = [];
+    const stage1Clamps: THREE.Object3D[] = [];
+    const stage2Clamps: THREE.Object3D[] = [];
+
+    const carbonDoubleMat = carbonMat.clone();
+    carbonDoubleMat.side = THREE.DoubleSide;
+    const gunmetalDoubleMat = gunmetalMat.clone();
+    gunmetalDoubleMat.side = THREE.DoubleSide;
 
     // =========================================================================
     // STAGE 1: HEAVY BOOSTER (y = 0 .. 16.0)
     // =========================================================================
-    const s1TankGeo = new THREE.CylinderGeometry(1.62, 1.65, 13.4, 36);
+    const s1TankGeo = new THREE.CylinderGeometry(1.62, 1.65, 13.28, 56);
     const s1Tank = new THREE.Mesh(s1TankGeo, stage1HullMat);
-    s1Tank.position.y = 2.1 + 13.4 / 2;
+    s1Tank.position.y = 2.1 + 13.28 / 2;
     s1Tank.castShadow = true;
     s1Tank.receiveShadow = true;
     stage1.add(s1Tank);
 
     // Lower gunmetal thrust skirt (y = 1.05 .. 2.2)
-    const thrustSkirt = new THREE.Mesh(new THREE.CylinderGeometry(1.66, 1.76, 1.25, 36), gunmetalMat);
+    const thrustSkirt = new THREE.Mesh(new THREE.CylinderGeometry(1.66, 1.76, 1.25, 56), gunmetalMat);
     thrustSkirt.position.y = 1.65;
     thrustSkirt.castShadow = true;
     stage1.add(thrustSkirt);
 
     // Bottom thermal engine deck
-    const engineDeck = new THREE.Mesh(new THREE.CylinderGeometry(1.68, 1.68, 0.22, 32), carbonMat);
+    const engineDeck = new THREE.Mesh(new THREE.CylinderGeometry(1.68, 1.68, 0.22, 48), carbonMat);
     engineDeck.position.y = 1.08;
     stage1.add(engineDeck);
 
-    // Upper interstage collar & machined separation ring
-    const s1TopRing = new THREE.Mesh(new THREE.CylinderGeometry(1.58, 1.63, 0.62, 36), carbonMat);
-    s1TopRing.position.y = 15.7;
+    // Open upper interstage collar & machined metallic interior bay (y = 15.3 .. 15.98)
+    const s1TopRing = new THREE.Mesh(
+      new THREE.CylinderGeometry(1.58, 1.625, 0.64, 56, 1, true),
+      carbonDoubleMat
+    );
+    s1TopRing.position.y = 15.66;
     stage1.add(s1TopRing);
 
-    const s1SepFlange = new THREE.Mesh(new THREE.TorusGeometry(1.6, 0.055, 8, 36), brushedTitaniumMat);
+    const s1InnerLiner = new THREE.Mesh(
+      new THREE.CylinderGeometry(1.48, 1.52, 0.60, 56, 1, true),
+      gunmetalDoubleMat
+    );
+    s1InnerLiner.position.y = 15.66;
+    stage1.add(s1InnerLiner);
+
+    const s1TopLip = new THREE.Mesh(new THREE.RingGeometry(1.46, 1.60, 56), brushedTitaniumMat);
+    s1TopLip.rotation.x = -Math.PI / 2;
+    s1TopLip.position.y = 15.97;
+    stage1.add(s1TopLip);
+
+    // 8 internal structural stringer ribs lining the Stage 1 interstage interior
+    for (let i = 0; i < 8; i++) {
+      const a = (i * Math.PI) / 4;
+      const rib = new THREE.Mesh(new THREE.BoxGeometry(0.06, 0.56, 0.08), brushedTitaniumMat);
+      rib.position.set(Math.cos(a) * 1.46, 15.66, Math.sin(a) * 1.46);
+      rib.rotation.y = -a;
+      stage1.add(rib);
+    }
+
+    // Domed metallic LOX upper bulkhead cap revealed as Stage 1 pulls away
+    const s1LoxDome = new THREE.Mesh(
+      new THREE.SphereGeometry(1.46, 48, 16, 0, Math.PI * 2, 0, Math.PI * 0.5),
+      brushedTitaniumMat
+    );
+    s1LoxDome.position.y = 15.34;
+    s1LoxDome.scale.set(1.0, 0.34, 1.0);
+    stage1.add(s1LoxDome);
+
+    const s1DomeWeldRing = new THREE.Mesh(new THREE.TorusGeometry(1.46, 0.042, 10, 48), gunmetalMat);
+    s1DomeWeldRing.rotation.x = Math.PI / 2;
+    s1DomeWeldRing.position.y = 15.36;
+    stage1.add(s1DomeWeldRing);
+
+    const s1PolarBoss = new THREE.Mesh(new THREE.CylinderGeometry(0.28, 0.36, 0.14, 32), gunmetalMat);
+    s1PolarBoss.position.y = 15.82;
+    stage1.add(s1PolarBoss);
+
+    const s1PolarCap = new THREE.Mesh(new THREE.CylinderGeometry(0.20, 0.22, 0.06, 24), brushedTitaniumMat);
+    s1PolarCap.position.y = 15.90;
+    stage1.add(s1PolarCap);
+
+    // 4 central pneumatic separation pusher rods mounted on the LOX upper dome
+    for (let i = 0; i < 4; i++) {
+      const a = (i * Math.PI) / 2;
+      const pusherGroup = new THREE.Group();
+      pusherGroup.rotation.y = a;
+
+      const sleeve = new THREE.Mesh(new THREE.CylinderGeometry(0.085, 0.10, 0.34, 20), gunmetalMat);
+      sleeve.position.set(0.82, 15.56, 0);
+      pusherGroup.add(sleeve);
+
+      const piston = new THREE.Mesh(new THREE.CylinderGeometry(0.045, 0.045, 0.42, 16), brushedTitaniumMat);
+      piston.position.set(0.82, 15.74, 0);
+      pusherGroup.add(piston);
+
+      const pad = new THREE.Mesh(new THREE.CylinderGeometry(0.11, 0.11, 0.04, 24), brushedTitaniumMat);
+      pad.position.set(0.82, 15.95, 0);
+      pusherGroup.add(pad);
+
+      const brace = new THREE.Mesh(new THREE.BoxGeometry(0.50, 0.055, 0.06), gunmetalMat);
+      brace.position.set(0.54, 15.78, 0);
+      brace.rotation.z = -0.18;
+      pusherGroup.add(brace);
+
+      stage1.add(pusherGroup);
+    }
+
+    const s1SepFlange = new THREE.Mesh(new THREE.TorusGeometry(1.6, 0.055, 12, 56), brushedTitaniumMat);
     s1SepFlange.rotation.x = Math.PI / 2;
     s1SepFlange.position.y = 15.96;
     stage1.add(s1SepFlange);
+
+    // 4 articulated metallic separation clamp latches around Stage 1 top flange (y = 15.92)
+    for (let i = 0; i < 4; i++) {
+      const angle = (i * Math.PI) / 2 + Math.PI / 4;
+      const clampMount = new THREE.Group();
+      clampMount.position.y = 15.92;
+      clampMount.rotation.y = angle;
+
+      const clampPivot = buildSeparationClamp(brushedTitaniumMat, gunmetalMat, 1.0);
+      clampPivot.name = `stage1-clamp-${i}`;
+      clampPivot.position.set(1.62, 0, 0);
+      clampMount.add(clampPivot);
+
+      stage1.add(clampMount);
+      stage1Clamps.push(clampPivot);
+    }
 
     // 4 sculpted gunmetal aerodynamic leg/stabilizer fairings
     for (let i = 0; i < 4; i++) {
@@ -508,7 +651,7 @@ export const aurora3Spec: RocketSpec = {
       const finGroup = new THREE.Group();
       finGroup.rotation.y = angle;
 
-      const fairing = new THREE.Mesh(new THREE.CylinderGeometry(0.16, 0.28, 3.8, 12), gunmetalMat);
+      const fairing = new THREE.Mesh(new THREE.CylinderGeometry(0.16, 0.28, 3.8, 24), gunmetalMat);
       fairing.position.set(1.74, 2.95, 0);
       fairing.rotation.z = 0.06;
       fairing.castShadow = true;
@@ -538,11 +681,11 @@ export const aurora3Spec: RocketSpec = {
     }
 
     // Dual external LOX / avionics raceways + clamp collars
-    const racewayMain = new THREE.Mesh(new THREE.CylinderGeometry(0.11, 0.11, 13.1, 10), brushedTitaniumMat);
+    const racewayMain = new THREE.Mesh(new THREE.CylinderGeometry(0.11, 0.11, 13.1, 20), brushedTitaniumMat);
     racewayMain.position.set(1.68, 8.7, 0);
     stage1.add(racewayMain);
 
-    const racewayAux = new THREE.Mesh(new THREE.CylinderGeometry(0.065, 0.065, 11.2, 8), gunmetalMat);
+    const racewayAux = new THREE.Mesh(new THREE.CylinderGeometry(0.065, 0.065, 11.2, 16), gunmetalMat);
     racewayAux.position.set(-1.67, 7.8, 0.16);
     stage1.add(racewayAux);
 
@@ -564,7 +707,7 @@ export const aurora3Spec: RocketSpec = {
         1.12,
         sootNozzleMat,
         glowMat,
-        20
+        36
       );
       bell.position.set(offset.x, 0.0, offset.z);
       stage1.add(bell);
@@ -573,20 +716,28 @@ export const aurora3Spec: RocketSpec = {
     // =========================================================================
     // STAGE 2: ORBITAL CORE (y = 0 .. 9.5)
     // =========================================================================
-    const interstageMat = carbonMat.clone();
-    interstageMat.side = THREE.DoubleSide;
     const interstage = new THREE.Mesh(
-      new THREE.CylinderGeometry(1.56, 1.6, 2.75, 36, 1, true),
-      interstageMat
+      new THREE.CylinderGeometry(1.56, 1.6, 2.75, 56, 1, true),
+      carbonDoubleMat
     );
     interstage.position.y = 2.75 / 2;
     interstage.castShadow = true;
     stage2.add(interstage);
 
-    const s2BaseRing = new THREE.Mesh(new THREE.TorusGeometry(1.58, 0.055, 8, 36), brushedTitaniumMat);
+    const s2BaseRing = new THREE.Mesh(new THREE.TorusGeometry(1.58, 0.055, 12, 56), brushedTitaniumMat);
     s2BaseRing.rotation.x = Math.PI / 2;
     s2BaseRing.position.y = 0.06;
     stage2.add(s2BaseRing);
+
+    // Internal interstage structural frame & aft engine thrust bulkhead ceiling (y = 0 .. 2.75)
+    const s2InterstageFrame = new THREE.Mesh(new THREE.TorusGeometry(1.52, 0.038, 10, 48), gunmetalMat);
+    s2InterstageFrame.rotation.x = Math.PI / 2;
+    s2InterstageFrame.position.y = 1.38;
+    stage2.add(s2InterstageFrame);
+
+    const s2AftBulkhead = new THREE.Mesh(new THREE.CylinderGeometry(1.53, 1.55, 0.14, 48), gunmetalMat);
+    s2AftBulkhead.position.y = 2.70;
+    stage2.add(s2AftBulkhead);
 
     const vacGlowMat = new THREE.MeshStandardMaterial({
       color: 0x382218,
@@ -608,19 +759,164 @@ export const aurora3Spec: RocketSpec = {
     });
     stage2NozzleGlow.push(vacExteriorMat);
 
-    const vacBell = buildEngineBell(0.32, 0.96, 2.45, vacExteriorMat, vacGlowMat, 26);
+    const vacBell = buildEngineBell(0.32, 0.96, 2.45, vacExteriorMat, vacGlowMat, 48);
     vacBell.position.y = 0.12;
     stage2.add(vacBell);
 
-    const s2Tank = new THREE.Mesh(new THREE.CylinderGeometry(1.52, 1.56, 6.0, 36), stage2HullMat);
+    // Gleaming metallic vacuum engine gimbal collar & twin TVC actuators (y = 2.1 .. 2.68)
+    const gimbalCollar = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.46, 0.42, 0.36, 36),
+      brushedTitaniumMat
+    );
+    gimbalCollar.position.y = 2.42;
+    stage2.add(gimbalCollar);
+
+    const gimbalFlange = new THREE.Mesh(new THREE.TorusGeometry(0.48, 0.048, 12, 36), gunmetalMat);
+    gimbalFlange.rotation.x = Math.PI / 2;
+    gimbalFlange.position.y = 2.34;
+    stage2.add(gimbalFlange);
+
+    for (const sideSign of [-1, 1]) {
+      const actuatorHousing = new THREE.Mesh(
+        new THREE.CylinderGeometry(0.055, 0.065, 0.56, 16),
+        gunmetalMat
+      );
+      actuatorHousing.position.set(0, 2.50, sideSign * 0.78);
+      actuatorHousing.rotation.x = sideSign * 1.05;
+      stage2.add(actuatorHousing);
+
+      const actuatorRod = new THREE.Mesh(
+        new THREE.CylinderGeometry(0.032, 0.032, 0.42, 14),
+        brushedTitaniumMat
+      );
+      actuatorRod.position.set(0, 2.39, sideSign * 0.58);
+      actuatorRod.rotation.x = sideSign * 1.05;
+      stage2.add(actuatorRod);
+    }
+
+    // Turbopump assembly & angled metallic gas-generator exhaust pipe beside the vacuum nozzle bell
+    const turboHousing = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.20, 0.22, 0.48, 24),
+      gunmetalMat
+    );
+    turboHousing.position.set(0.66, 2.26, 0.24);
+    stage2.add(turboHousing);
+
+    for (const fy of [2.04, 2.48]) {
+      const turboFlange = new THREE.Mesh(
+        new THREE.CylinderGeometry(0.245, 0.245, 0.05, 24),
+        brushedTitaniumMat
+      );
+      turboFlange.position.set(0.66, fy, 0.24);
+      stage2.add(turboFlange);
+    }
+
+    const turboElbow = new THREE.Mesh(
+      new THREE.TorusGeometry(0.22, 0.065, 12, 24, Math.PI * 0.55),
+      brushedTitaniumMat
+    );
+    turboElbow.position.set(0.46, 2.26, 0.24);
+    turboElbow.rotation.z = Math.PI * 0.45;
+    stage2.add(turboElbow);
+
+    const exhaustPipe = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.085, 0.12, 1.98, 24),
+      brushedTitaniumMat
+    );
+    exhaustPipe.position.set(0.94, 1.22, 0.24);
+    exhaustPipe.rotation.z = 0.18;
+    stage2.add(exhaustPipe);
+
+    const exhaustTip = new THREE.Mesh(new THREE.TorusGeometry(0.12, 0.024, 10, 24), sootNozzleMat);
+    exhaustTip.rotation.x = Math.PI / 2;
+    exhaustTip.rotation.y = 0.18;
+    exhaustTip.position.set(1.12, 0.25, 0.24);
+    stage2.add(exhaustTip);
+
+    // Opposite-side cryogenic feed line into combustion chamber
+    const cryoFeedLine = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.065, 0.065, 0.85, 18),
+      brushedTitaniumMat
+    );
+    cryoFeedLine.position.set(-0.56, 2.28, -0.18);
+    cryoFeedLine.rotation.z = -0.26;
+    stage2.add(cryoFeedLine);
+
+    const s2Tank = new THREE.Mesh(new THREE.CylinderGeometry(1.52, 1.56, 6.0, 56), stage2HullMat);
     s2Tank.position.y = 2.75 + 3.0;
     s2Tank.castShadow = true;
     s2Tank.receiveShadow = true;
     stage2.add(s2Tank);
 
-    const s2Adapter = new THREE.Mesh(new THREE.CylinderGeometry(1.48, 1.52, 0.75, 36), gunmetalMat);
+    // Open upper payload adapter collar (y = 8.75 .. 9.50) housing Stage 2 bulkhead & separation ring
+    const s2Adapter = new THREE.Mesh(
+      new THREE.CylinderGeometry(1.48, 1.52, 0.75, 56, 1, true),
+      gunmetalDoubleMat
+    );
     s2Adapter.position.y = 8.75 + 0.375;
     stage2.add(s2Adapter);
+
+    const s2AdapterLiner = new THREE.Mesh(
+      new THREE.CylinderGeometry(1.38, 1.44, 0.68, 48, 1, true),
+      carbonDoubleMat
+    );
+    s2AdapterLiner.position.y = 9.12;
+    stage2.add(s2AdapterLiner);
+
+    // Domed metallic Stage 2 top bulkhead revealed when Stage 3 capsule separates into Orbit
+    const s2TopDome = new THREE.Mesh(
+      new THREE.SphereGeometry(1.39, 48, 16, 0, Math.PI * 2, 0, Math.PI * 0.5),
+      brushedTitaniumMat
+    );
+    s2TopDome.position.y = 8.84;
+    s2TopDome.scale.set(1.0, 0.34, 1.0);
+    stage2.add(s2TopDome);
+
+    const s2TopBoss = new THREE.Mesh(new THREE.CylinderGeometry(0.24, 0.30, 0.11, 32), gunmetalMat);
+    s2TopBoss.position.y = 9.33;
+    stage2.add(s2TopBoss);
+
+    // 4 compact metallic payload separation pusher struts inside Stage 2 adapter
+    for (let i = 0; i < 4; i++) {
+      const a = (i * Math.PI) / 2;
+      const strut = new THREE.Mesh(new THREE.CylinderGeometry(0.04, 0.055, 0.36, 16), brushedTitaniumMat);
+      strut.position.set(Math.cos(a) * 0.92, 9.28, Math.sin(a) * 0.92);
+      stage2.add(strut);
+
+      const strutPad = new THREE.Mesh(new THREE.CylinderGeometry(0.085, 0.085, 0.035, 20), gunmetalMat);
+      strutPad.position.set(Math.cos(a) * 0.92, 9.46, Math.sin(a) * 0.92);
+      stage2.add(strutPad);
+    }
+
+    // Visible brushed-titanium payload separation ring & top mating bevel
+    const s2PayloadRing = new THREE.Mesh(
+      new THREE.TorusGeometry(1.48, 0.052, 12, 56),
+      brushedTitaniumMat
+    );
+    s2PayloadRing.rotation.x = Math.PI / 2;
+    s2PayloadRing.position.y = 9.48;
+    stage2.add(s2PayloadRing);
+
+    const s2PayloadLip = new THREE.Mesh(new THREE.RingGeometry(1.37, 1.49, 56), brushedTitaniumMat);
+    s2PayloadLip.rotation.x = -Math.PI / 2;
+    s2PayloadLip.position.y = 9.49;
+    stage2.add(s2PayloadLip);
+
+    // 4 articulated metallic separation clamp latches around Stage 2 top adapter (y = 9.45)
+    for (let i = 0; i < 4; i++) {
+      const angle = (i * Math.PI) / 2 + Math.PI / 4;
+      const clampMount = new THREE.Group();
+      clampMount.position.y = 9.45;
+      clampMount.rotation.y = angle;
+
+      const clampPivot = buildSeparationClamp(brushedTitaniumMat, gunmetalMat, 0.92);
+      clampPivot.name = `stage2-clamp-${i}`;
+      clampPivot.position.set(1.50, 0, 0);
+      clampMount.add(clampPivot);
+
+      stage2.add(clampMount);
+      stage2Clamps.push(clampPivot);
+    }
 
     // =========================================================================
     // STAGE 3: OBSIDIAN THERMAL-TILE CREW CAPSULE (y = 0 .. 5.2)
@@ -632,7 +928,7 @@ export const aurora3Spec: RocketSpec = {
       new THREE.Vector2(1.52, 0.38),
       new THREE.Vector2(1.5, 0.48),
     ];
-    const heatShield = new THREE.Mesh(new THREE.LatheGeometry(hsPoints, 36), heatShieldMat);
+    const heatShield = new THREE.Mesh(new THREE.LatheGeometry(hsPoints, 56), heatShieldMat);
     heatShield.castShadow = true;
     stage3.add(heatShield);
 
@@ -644,7 +940,7 @@ export const aurora3Spec: RocketSpec = {
       new THREE.Vector2(0.72, 4.25),
       new THREE.Vector2(0.66, 4.32),
     ];
-    const capMesh = new THREE.Mesh(new THREE.LatheGeometry(capPoints, 36), capsuleHullMat);
+    const capMesh = new THREE.Mesh(new THREE.LatheGeometry(capPoints, 56), capsuleHullMat);
     capMesh.castShadow = true;
     capMesh.receiveShadow = true;
     stage3.add(capMesh);
@@ -677,7 +973,7 @@ export const aurora3Spec: RocketSpec = {
       stage3.add(pod);
     }
 
-    const bayMesh = new THREE.Mesh(new THREE.CylinderGeometry(0.66, 0.68, 0.2, 24), carbonMat);
+    const bayMesh = new THREE.Mesh(new THREE.CylinderGeometry(0.66, 0.68, 0.2, 48), carbonMat);
     bayMesh.position.y = 4.34;
     stage3.add(bayMesh);
 
@@ -691,11 +987,11 @@ export const aurora3Spec: RocketSpec = {
       new THREE.Vector2(0.22, 0.85),
       new THREE.Vector2(0.0, 0.9),
     ];
-    const noseMesh = new THREE.Mesh(new THREE.LatheGeometry(nosePoints, 24), brushedTitaniumMat);
+    const noseMesh = new THREE.Mesh(new THREE.LatheGeometry(nosePoints, 48), brushedTitaniumMat);
     noseMesh.castShadow = true;
     noseCap.add(noseMesh);
 
-    const dockRing = new THREE.Mesh(new THREE.TorusGeometry(0.46, 0.04, 8, 20), gunmetalMat);
+    const dockRing = new THREE.Mesh(new THREE.TorusGeometry(0.46, 0.04, 12, 48), gunmetalMat);
     dockRing.rotation.x = Math.PI / 2;
     dockRing.position.y = 0.56;
     noseCap.add(dockRing);
@@ -730,18 +1026,20 @@ export const aurora3Spec: RocketSpec = {
       chuteArm.rotation.y = az;
 
       const tiltedCluster = new THREE.Group();
+      tiltedCluster.name = `chute-canopy-${i}`;
       tiltedCluster.rotation.z = -spreadAngle;
 
       const domeGeo = new THREE.SphereGeometry(
         canopyRadius,
-        24,
-        12,
+        36,
+        16,
         0,
         Math.PI * 2,
         0.08,
         Math.PI * 0.44
       );
       const dome = new THREE.Mesh(domeGeo, chuteCanopyMat);
+      dome.name = 'canopy-dome';
       dome.position.y = lineLength;
       dome.scale.set(1.0, 0.82, 1.0);
       dome.castShadow = true;
@@ -750,7 +1048,7 @@ export const aurora3Spec: RocketSpec = {
       const cordPositions: number[] = [];
       const hemY = lineLength + canopyRadius * 0.82 * Math.cos(0.08 + Math.PI * 0.44);
       const hemR = canopyRadius * Math.sin(0.08 + Math.PI * 0.44);
-      const cordCount = 8;
+      const cordCount = 12;
       for (let c = 0; c < cordCount; c++) {
         const ca = (c * Math.PI * 2) / cordCount;
         cordPositions.push(0, 0, 0);
@@ -759,6 +1057,7 @@ export const aurora3Spec: RocketSpec = {
       const cordGeo = new THREE.BufferGeometry();
       cordGeo.setAttribute('position', new THREE.Float32BufferAttribute(cordPositions, 3));
       const cords = new THREE.LineSegments(cordGeo, cordMat);
+      cords.name = 'canopy-cords';
       tiltedCluster.add(cords);
 
       chuteArm.add(tiltedCluster);
@@ -780,6 +1079,8 @@ export const aurora3Spec: RocketSpec = {
         stage2NozzleGlow,
         noseCap,
         chuteCanopies,
+        stage1Clamps,
+        stage2Clamps,
       },
     };
   },
