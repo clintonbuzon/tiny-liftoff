@@ -8,7 +8,7 @@ import type { RocketBuildResult, RocketSpec } from './rockets/types';
 import { CameraRig } from './scene/cameraRig';
 import { FlightEffects } from './scene/effects';
 import { SpaceEnvironment } from './scene/environment';
-import { Studio } from './scene/studio';
+import { SHARED_SUN_DIRECTION, Studio } from './scene/studio';
 import { Hud } from './ui/hud';
 
 declare global {
@@ -558,6 +558,14 @@ class TinyLiftoffApp {
         Math.max(0.01, radialWidth)
       );
 
+      // Update ringsail parachute cloth vertex shader (gore billowing, breathing, flutter & backlit nylon)
+      this.rocketBuild.handles?.updateChuteCloth?.(
+        t,
+        Math.abs(snapshot.verticalSpeedMps),
+        reef,
+        SHARED_SUN_DIRECTION
+      );
+
       // Independent canopy breathing, fabric ripple & cord sway on each of the 3 canopies!
       const speedRatio = THREE.MathUtils.clamp(Math.abs(snapshot.verticalSpeedMps) / 38, 0.3, 1.5);
       const canopies = this.rocketBuild.handles?.chuteCanopies ?? [];
@@ -608,6 +616,7 @@ class TinyLiftoffApp {
       );
     } else if (snapshot.phase === 'LANDED') {
       this.impactElapsed += dt;
+      this.rocketBuild.handles?.updateChuteCloth?.(t, 2.0, 0.35, SHARED_SUN_DIRECTION);
 
       // Subtle pulsing recovery strobe LED every ~1.2s once landed
       this.recoveryBeaconGroup.visible = true;
@@ -632,9 +641,9 @@ class TinyLiftoffApp {
         this.activeRocketGroup.rotation.x += (waveX - this.activeRocketGroup.rotation.x) * Math.min(1, dt * 3.2);
         this.activeRocketGroup.rotation.y += (0 - this.activeRocketGroup.rotation.y) * Math.min(1, dt * 2.0);
 
-        const waterChuteT = THREE.MathUtils.clamp(this.impactElapsed / 3.5, 0, 1);
+        const waterChuteT = THREE.MathUtils.clamp(this.impactElapsed / 2.2, 0, 1);
         const ease = waterChuteT * waterChuteT * (3 - 2 * waterChuteT);
-        const sinkFade = 1 - THREE.MathUtils.clamp((this.impactElapsed - 3.5) / 1.5, 0, 1);
+        const sinkFade = 1 - THREE.MathUtils.clamp((this.impactElapsed - 2.2) / 1.4, 0, 1);
         if (sinkFade > 0.015) {
           this.rocketBuild.parachutes.visible = true;
           this.rocketBuild.parachutes.rotation.z = THREE.MathUtils.lerp(0, 0.55, ease);
@@ -784,7 +793,7 @@ class TinyLiftoffApp {
       this.elapsedTotal
     );
 
-    // 6. Update tilted rocket fire, 3D trajectory ribbon, minimal orbital trace & parachute wind streaks
+    // 6. Update tilted rocket fire, 3D trajectory ribbon, minimal orbital trace & canopy wisps/shadow
     const isStage2 = !liveSnapshot.stage1Attached && liveSnapshot.stage2Attached;
     this.effects.update(dt, this.elapsedTotal, {
       phase: liveSnapshot.phase,
@@ -800,6 +809,8 @@ class TinyLiftoffApp {
       horizontalSpeedMps: liveSnapshot.horizontalSpeedMps,
       pitchRad: liveSnapshot.pitchRad,
       spec: this.spec,
+      sunDir: SHARED_SUN_DIRECTION,
+      chuteReefFactor: liveSnapshot.chuteReefFactor,
     });
 
     // 7. Dynamic lighting, centered 360° camera rig, and synced dual-pass planet camera!
@@ -816,7 +827,13 @@ class TinyLiftoffApp {
       liveSnapshot.reentryHeat,
       this.activeRocketGroup.quaternion
     );
-    this.cameraRig.update(dt, liveSnapshot.phase, activeCenterY, rumble);
+    this.cameraRig.update(
+      dt,
+      liveSnapshot.phase,
+      activeCenterY,
+      rumble,
+      liveSnapshot.altitudeMeters
+    );
     this.environment.syncPlanetCamera(
       this.studio.planetCamera,
       this.studio.camera,

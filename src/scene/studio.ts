@@ -1,5 +1,16 @@
 import * as THREE from 'three';
 
+/**
+ * Shared normalized daylight sun direction used identically across Pass 1 (planetary Earth & sky)
+ * and Pass 2 (rocket, launchpad, archipelago, and coastal ocean) to prevent lighting mismatches.
+ */
+export const SHARED_SUN_DIRECTION = new THREE.Vector3(70, 145, 50).normalize();
+
+function smoothstep01(edge0: number, edge1: number, x: number): number {
+  const t = THREE.MathUtils.clamp((x - edge0) / (edge1 - edge0), 0, 1);
+  return t * t * (3 - 2 * t);
+}
+
 export class Studio {
   public readonly renderer: THREE.WebGLRenderer;
   public readonly scene: THREE.Scene;
@@ -16,7 +27,16 @@ export class Studio {
   private canvas: HTMLCanvasElement;
 
   // Scratch objects to avoid per-frame allocations
-  private readonly tmpSpaceColor = new THREE.Color(0xfff9f0);
+  private readonly daySunColor = new THREE.Color(0xfff2e0);
+  private readonly spaceSunColor = new THREE.Color(0xfff9f0);
+  private readonly dayHemiSky = new THREE.Color(0x88a8c8);
+  private readonly spaceHemiSky = new THREE.Color(0x16243d);
+  private readonly dayHemiGround = new THREE.Color(0x454a44);
+  private readonly spaceHemiGround = new THREE.Color(0x26548a);
+  private readonly dayRimColor = new THREE.Color(0x7ca2c9);
+  private readonly spaceRimColor = new THREE.Color(0x6eaef0);
+  private readonly dayFogColor = new THREE.Color(0x9ab4cb);
+  private readonly stratFogColor = new THREE.Color(0x1d375b);
   private readonly tmpLightOffset = new THREE.Vector3();
 
   constructor(canvas: HTMLCanvasElement) {
@@ -29,7 +49,7 @@ export class Studio {
       alpha: false,
     });
     this.renderer.autoClear = false;
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2.75));
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
     this.renderer.setSize(window.innerWidth, window.innerHeight, false);
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.renderer.toneMappingExposure = 0.96;
@@ -54,7 +74,7 @@ export class Studio {
     this.setupBalancedDaylightEnvironmentMap();
 
     this.sunLight = new THREE.DirectionalLight(0xfff2e0, 2.55);
-    this.sunLight.position.set(90, 95, 45);
+    this.sunLight.position.copy(SHARED_SUN_DIRECTION).multiplyScalar(180);
     this.sunLight.castShadow = true;
     this.sunLight.shadow.mapSize.width = 2048;
     this.sunLight.shadow.mapSize.height = 2048;
@@ -101,6 +121,9 @@ export class Studio {
     const envGeo = new THREE.SphereGeometry(50, 32, 16);
     const envMat = new THREE.ShaderMaterial({
       side: THREE.BackSide,
+      uniforms: {
+        uSunDir: { value: SHARED_SUN_DIRECTION.clone() },
+      },
       vertexShader: /* glsl */ `
         varying vec3 vDir;
         void main() {
@@ -109,13 +132,14 @@ export class Studio {
         }
       `,
       fragmentShader: /* glsl */ `
+        uniform vec3 uSunDir;
         varying vec3 vDir;
         void main() {
           vec3 d = normalize(vDir);
-          vec3 zenith = vec3(0.20, 0.34, 0.50);
-          vec3 horizon = vec3(0.56, 0.66, 0.76);
-          vec3 ground = vec3(0.14, 0.22, 0.28);
-          vec3 sunDir = normalize(vec3(90.0, 95.0, 45.0));
+          vec3 zenith = vec3(0.18, 0.33, 0.52);
+          vec3 horizon = vec3(0.58, 0.67, 0.76);
+          vec3 ground = vec3(0.12, 0.21, 0.29);
+          vec3 sunDir = normalize(uSunDir);
 
           vec3 col = d.y >= 0.0
             ? mix(horizon, zenith, pow(clamp(d.y, 0.0, 1.0), 0.52))
@@ -123,7 +147,7 @@ export class Studio {
 
           // Soft non-glaring sky lobe so metallic hulls get clean reflections without blown-out glare
           float sun = max(dot(d, sunDir), 0.0);
-          col += vec3(0.98, 0.94, 0.88) * (pow(sun, 8.0) * 0.18 + pow(sun, 42.0) * 0.32);
+          col += vec3(0.98, 0.94, 0.86) * (pow(sun, 8.0) * 0.18 + pow(sun, 42.0) * 0.32);
           gl_FragColor = vec4(col, 1.0);
         }
       `,
@@ -146,7 +170,7 @@ export class Studio {
   public readonly handleResize = (): void => {
     const width = Math.max(1, window.innerWidth);
     const height = Math.max(1, window.innerHeight);
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2.75));
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
     this.renderer.setSize(width, height, false);
     const aspect = width / height;
     const fov = aspect < 0.75 ? 52 : aspect < 1.1 ? 47 : 44;
@@ -166,21 +190,26 @@ export class Studio {
     reentryHeat: number,
     rocketWorldQuat?: THREE.Quaternion
   ): void {
-    const spaceFactor = THREE.MathUtils.clamp((altitudeMeters - 12_000) / 23_000, 0, 1);
-    const fogFade = THREE.MathUtils.clamp(1 - altitudeMeters / 9_000, 0, 1);
+    // Smooth, snap-free transitions spanning ground (0 km) through stratosphere to orbit (120 km)
+    const stratFactor = smoothstep01(4_000, 55_000, altitudeMeters);
+    const orbitFactor = smoothstep01(0, 120_000, altitudeMeters);
+    const earthshineFactor = smoothstep01(12_000, 120_000, altitudeMeters);
+    const fogColorMix = smoothstep01(0, 14_000, altitudeMeters);
+    const fogFade = THREE.MathUtils.clamp(1 - altitudeMeters / 12_000, 0, 1);
 
     this.fog.density = 0.000042 * fogFade * fogFade;
+    this.fog.color.copy(this.dayFogColor).lerp(this.stratFogColor, fogColorMix);
 
-    this.sunLight.color.setHex(0xfff2e0).lerp(this.tmpSpaceColor, spaceFactor);
-    this.sunLight.intensity = THREE.MathUtils.lerp(2.55, 2.9, spaceFactor);
-    this.scene.environmentIntensity = THREE.MathUtils.lerp(0.55, 0.35, spaceFactor);
+    this.sunLight.color.copy(this.daySunColor).lerp(this.spaceSunColor, stratFactor);
+    this.sunLight.intensity = THREE.MathUtils.lerp(2.55, 2.9, orbitFactor);
+    this.scene.environmentIntensity = THREE.MathUtils.lerp(0.55, 0.35, stratFactor);
 
-    this.hemiLight.intensity = THREE.MathUtils.lerp(0.68, 0.32, spaceFactor);
-    this.hemiLight.color.setHex(spaceFactor > 0.5 ? 0x16243d : 0x88a8c8);
-    this.hemiLight.groundColor.setHex(spaceFactor > 0.5 ? 0x26548a : 0x454a44);
+    this.hemiLight.intensity = THREE.MathUtils.lerp(0.68, 0.32, stratFactor);
+    this.hemiLight.color.copy(this.dayHemiSky).lerp(this.spaceHemiSky, stratFactor);
+    this.hemiLight.groundColor.copy(this.dayHemiGround).lerp(this.spaceHemiGround, earthshineFactor);
 
-    this.rimLight.intensity = THREE.MathUtils.lerp(0.44, 0.78, spaceFactor);
-    this.rimLight.color.setHex(spaceFactor > 0.5 ? 0x6eaef0 : 0x7ca2c9);
+    this.rimLight.intensity = THREE.MathUtils.lerp(0.44, 0.78, earthshineFactor);
+    this.rimLight.color.copy(this.dayRimColor).lerp(this.spaceRimColor, earthshineFactor);
 
     this.tmpLightOffset.set(0, reentryHeat > 0.05 ? -1.6 : -4.0, 0);
     if (rocketWorldQuat) {

@@ -10,8 +10,8 @@ export class CameraRig {
   private userAdjustedCamera = false;
   private shakeTime = 0;
   private lastShakeOffset = new THREE.Vector3();
-  private readonly upAxis = new THREE.Vector3(0, 1, 0);
   private readonly tmpOffset = new THREE.Vector3();
+  private readonly tmpSpherical = new THREE.Spherical();
 
   constructor(camera: THREE.PerspectiveCamera, domElement: HTMLElement) {
     this.camera = camera;
@@ -93,17 +93,12 @@ export class CameraRig {
     dt: number,
     phase: FlightPhase,
     activeCenterY: number,
-    rumbleIntensity: number
+    rumbleIntensity: number,
+    altitudeMeters = 0
   ): void {
     // Remove previous frame's micro-shake before OrbitControls updates
     this.camera.position.sub(this.lastShakeOffset);
     this.controls.target.sub(this.lastShakeOffset);
-
-    // Keep zoom distance 100% consistent across all stages & phases — NEVER auto-zoom back in!
-    // Clamp polar angle above ocean/ground while on surface; unlock full 360 vertical orbit in flight/space!
-    const nearSurface = phase === 'PAD_IDLE' || phase === 'COUNTDOWN' || phase === 'LANDED';
-    const targetMaxPolar = nearSurface ? Math.PI * 0.492 : Math.PI - 0.08;
-    this.controls.maxPolarAngle += (targetMaxPolar - this.controls.maxPolarAngle) * Math.min(1, dt * 4);
 
     // Smoothly track the active spacecraft's vertical center of mass while preserving exact camera offset & zoom distance
     const prevTargetY = this.currentTarget.y;
@@ -114,10 +109,46 @@ export class CameraRig {
     this.controls.target.copy(this.currentTarget);
     this.camera.position.y += deltaTargetY;
 
-    // Gentle scenic orbit drift in space only when user hasn't manually positioned the view (preserves exact distance!)
+    // Keep zoom distance 100% consistent across all stages & phases — NEVER auto-zoom back in!
+    // Clamp polar angle above ocean/ground while on surface; when airborne, smoothly unlock 360°
+    // vertical orbit while always keeping camera.position.y >= (-altitudeMeters + 8 m) above the ocean.
+    const nearSurface = phase === 'PAD_IDLE' || phase === 'COUNTDOWN' || phase === 'LANDED';
+    if (nearSurface) {
+      const targetMaxPolar = Math.PI * 0.492;
+      this.controls.maxPolarAngle += (targetMaxPolar - this.controls.maxPolarAngle) * Math.min(1, dt * 4);
+    } else {
+      const camDist = Math.max(
+        this.controls.minDistance,
+        this.camera.position.distanceTo(this.controls.target)
+      );
+      const minCamY = -altitudeMeters + 8.0;
+      const cosLimit = THREE.MathUtils.clamp(
+        (minCamY - this.currentTarget.y) / camDist,
+        -1.0,
+        Math.cos(this.controls.minPolarAngle)
+      );
+      const safeAirborneMaxPolar = Math.min(Math.PI - 0.08, Math.acos(cosLimit));
+      const easedPolar =
+        this.controls.maxPolarAngle +
+        (safeAirborneMaxPolar - this.controls.maxPolarAngle) * Math.min(1, dt * 5.0);
+      // Ease smoothly as altitude opens up, but never exceed the instantaneous underground safety bound
+      this.controls.maxPolarAngle = Math.min(easedPolar, safeAirborneMaxPolar);
+    }
+
+    // Gentle scenic orbit framing over Philippines, Taiwan, Korea & Japan only when user hasn't manually positioned the view
     if (phase === 'ORBIT' && !this.userAdjustedCamera) {
       this.tmpOffset.copy(this.camera.position).sub(this.controls.target);
-      this.tmpOffset.applyAxisAngle(this.upAxis, dt * 0.14);
+      this.tmpSpherical.setFromVector3(this.tmpOffset);
+      // Gently drift azimuth toward ~+0.35 rad (looking North-Northeast over Luzon, Taiwan, Korea & Japan)
+      const targetOrbitAzimuth = 0.35 + Math.sin(this.shakeTime * 0.04) * 0.25;
+      const dTheta = Math.atan2(
+        Math.sin(targetOrbitAzimuth - this.tmpSpherical.theta),
+        Math.cos(targetOrbitAzimuth - this.tmpSpherical.theta)
+      );
+      this.tmpSpherical.theta += dTheta * Math.min(1, dt * 0.45);
+      const targetOrbitPolar = 0.94;
+      this.tmpSpherical.phi += (targetOrbitPolar - this.tmpSpherical.phi) * Math.min(1, dt * 1.1);
+      this.tmpOffset.setFromSpherical(this.tmpSpherical);
       this.camera.position.copy(this.controls.target).add(this.tmpOffset);
     }
 

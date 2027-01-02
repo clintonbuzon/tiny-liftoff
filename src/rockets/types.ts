@@ -31,6 +31,13 @@ export interface RocketBuildResult {
     stage1Clamps?: THREE.Object3D[];
     /** Articulated separation clamp latch pivots around Stage 2/3 seam (rotate local rotation.z negatively to swing outward). */
     stage2Clamps?: THREE.Object3D[];
+    /** Updates parachute ringsail cloth shader uniforms (time, airspeed, reef factor, sun direction) with zero allocations. */
+    updateChuteCloth?: (
+      timeSec: number,
+      airspeedMps: number,
+      reefFactor: number,
+      sunDir: THREE.Vector3
+    ) => void;
   };
 }
 

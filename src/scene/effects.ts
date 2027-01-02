@@ -86,6 +86,59 @@ function createEngineGlowSpriteTexture(): THREE.CanvasTexture {
 }
 
 /**
+ * Generates a soft, radially blurred 3-lobe triple-canopy + central capsule shadow texture
+ * that fades cleanly to zero alpha well before the plane edges.
+ */
+function createChuteShadowTexture(): THREE.CanvasTexture {
+  const size = 256;
+  const canvas = document.createElement('canvas');
+  canvas.width = size;
+  canvas.height = size;
+  const ctx = canvas.getContext('2d')!;
+  ctx.clearRect(0, 0, size, size);
+
+  const cx = size * 0.5;
+  const cy = size * 0.5;
+
+  // Soft wide ambient penumbra
+  const penumbra = ctx.createRadialGradient(cx, cy, 8, cx, cy, 114);
+  penumbra.addColorStop(0, 'rgba(8, 14, 24, 0.24)');
+  penumbra.addColorStop(0.65, 'rgba(8, 14, 24, 0.12)');
+  penumbra.addColorStop(1, 'rgba(8, 14, 24, 0.0)');
+  ctx.fillStyle = penumbra;
+  ctx.fillRect(0, 0, size, size);
+
+  // 3 soft radial canopy lobes matching the triple parachute azimuths
+  for (let i = 0; i < 3; i++) {
+    const az = (i * Math.PI * 2) / 3 + Math.PI / 6;
+    const lx = cx + Math.cos(az) * 36;
+    const ly = cy + Math.sin(az) * 36;
+    const lobe = ctx.createRadialGradient(lx, ly, 4, lx, ly, 62);
+    lobe.addColorStop(0, 'rgba(6, 12, 22, 0.56)');
+    lobe.addColorStop(0.5, 'rgba(6, 12, 22, 0.28)');
+    lobe.addColorStop(1, 'rgba(6, 12, 22, 0.0)');
+    ctx.fillStyle = lobe;
+    ctx.beginPath();
+    ctx.arc(lx, ly, 62, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // Soft central capsule core shadow
+  const cap = ctx.createRadialGradient(cx, cy, 2, cx, cy, 42);
+  cap.addColorStop(0, 'rgba(5, 10, 18, 0.42)');
+  cap.addColorStop(0.55, 'rgba(5, 10, 18, 0.18)');
+  cap.addColorStop(1, 'rgba(5, 10, 18, 0.0)');
+  ctx.fillStyle = cap;
+  ctx.beginPath();
+  ctx.arc(cx, cy, 42, 0, Math.PI * 2);
+  ctx.fill();
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
+/**
  * Pooled GPU-friendly VFX system supporting tilted parabolic rocket trajectories:
  * - plumeGroup & reentryGroup can be mounted directly on activeRocketGroup so fire & plasma tilt seamlessly!
  * - Exhaust smoke & sparks stream out along the tilted rocket thrust axis (-Y rotated by rocketQuat).
@@ -149,23 +202,19 @@ export class FlightEffects {
   private trailGeometry: THREE.BufferGeometry;
   private trailMat: THREE.ShaderMaterial;
   private trailMesh: THREE.Mesh;
+  private wasTrailEmitting = false;
   private readonly trailTargetColorHead = new THREE.Color(0xfff1d4);
   private readonly trailTargetColorTail = new THREE.Color(0xe8dfd2);
 
-  // Dynamic Parachute Slipstream Wind Streaks (48 pooled vertical streaks)
-  private readonly chuteWindCount = 48;
-  private chuteWindAngle: Float32Array;
-  private chuteWindRadius: Float32Array;
-  private chuteWindY: Float32Array;
-  private chuteWindLen: Float32Array;
-  private chuteWindSpeedMult: Float32Array;
-  private chuteWindPhase: Float32Array;
-  private chuteWindPositions: Float32Array;
-  private chuteWindAlphas: Float32Array;
-  private chuteWindGeometry: THREE.BufferGeometry;
-  private chuteWindMat: THREE.ShaderMaterial;
-  private chuteWindLines: THREE.LineSegments;
+  // Soft final-approach parachute shadow disc & canopy apex-vent air-wisp anchors (zero per-frame alloc)
+  private chuteShadowMat: THREE.MeshBasicMaterial;
+  private chuteShadowMesh: THREE.Mesh;
+  private readonly chuteApexOffsets: readonly THREE.Vector3[];
+  private chuteApexIndex = 0;
   private emitAccumChuteWisp = 0;
+  private landedShadowAge = 0;
+  private readonly defaultSunDir = new THREE.Vector3(90, 95, 45).normalize();
+  private readonly tmpSunDir = new THREE.Vector3();
 
   // Cached active rocket dimensions (from RocketSpec, never hardcoded)
   private stage1HalfHeight = 8.0;
@@ -675,11 +724,11 @@ export class FlightEffects {
           if (vAlpha <= 0.002) discard;
           // Soft feathered edge across ribbon width
           float distFromCenter = abs(vUv.y - 0.5) * 2.0;
-          float edgeFeather = pow(max(0.0, 1.0 - distFromCenter), mix(1.65, 2.25, uDashMode));
+          float edgeFeather = pow(max(0.0, 1.0 - distFromCenter), mix(2.35, 2.5, uDashMode));
 
           // Smooth head taper & long graceful tail fade
-          float headFade = smoothstep(0.0, 0.045, vUv.x);
-          float tailFade = pow(max(0.0, 1.0 - vUv.x), mix(1.32, 1.5, uDashMode));
+          float headFade = smoothstep(0.0, 0.08, vUv.x);
+          float tailFade = pow(max(0.0, 1.0 - vUv.x), mix(1.85, 1.6, uDashMode));
 
           // Animated flow wave / orbital moving light dashes (flowing backward as uv.x increases)
           float wave = sin(vUv.x * uPulseFreq - uTime * uPulseSpeed);
@@ -687,8 +736,8 @@ export class FlightEffects {
           float orbitDash = 0.48 + 0.52 * smoothstep(0.18, 0.92, wave);
           float motionMod = mix(softPulse, mix(1.0, orbitDash, uPulseStrength), uDashMode);
 
-          // Crisp luminous centerline core glint
-          float coreLine = pow(max(0.0, 1.0 - distFromCenter), 4.6) * (0.24 + 0.36 * uDashMode);
+          // Subtle centerline glint for contrail, crisp core for orbital dashed trace
+          float coreLine = pow(max(0.0, 1.0 - distFromCenter), 4.6) * mix(0.08, 0.56, uDashMode);
 
           vec3 col = mix(uColorHead, uColorTail, smoothstep(0.0, 0.74, vUv.x));
           col += vec3(0.22, 0.25, 0.3) * coreLine;
@@ -706,71 +755,33 @@ export class FlightEffects {
     this.root.add(this.trailMesh);
 
     // =========================================================================
-    // 7. POOLED PARACHUTE SLIPSTREAM WIND STREAKS (48 vertical streaks in cylinder)
+    // 7. SOFT FINAL-APPROACH PARACHUTE SHADOW & CANOPY APEX-VENT ANCHORS
     // =========================================================================
-    const windCount = this.chuteWindCount;
-    this.chuteWindAngle = new Float32Array(windCount);
-    this.chuteWindRadius = new Float32Array(windCount);
-    this.chuteWindY = new Float32Array(windCount);
-    this.chuteWindLen = new Float32Array(windCount);
-    this.chuteWindSpeedMult = new Float32Array(windCount);
-    this.chuteWindPhase = new Float32Array(windCount);
-    this.chuteWindPositions = new Float32Array(windCount * 2 * 3);
-    this.chuteWindAlphas = new Float32Array(windCount * 2);
-
-    for (let i = 0; i < windCount; i++) {
-      // Golden-angle staggered distribution around cylinder radius 3.5..16m, height -12..+26m
-      const frac = i / windCount;
-      this.chuteWindAngle[i] = i * 2.39996323 + (Math.random() - 0.5) * 0.25;
-      this.chuteWindRadius[i] = 3.5 + ((i * 19) % windCount) / windCount * 12.5;
-      this.chuteWindY[i] = -12 + frac * 38;
-      this.chuteWindLen[i] = 2.6 + Math.random() * 3.6;
-      this.chuteWindSpeedMult[i] = 0.78 + Math.random() * 0.52;
-      this.chuteWindPhase[i] = Math.random() * Math.PI * 2;
-    }
-
-    this.chuteWindGeometry = new THREE.BufferGeometry();
-    const windPosAttr = new THREE.BufferAttribute(this.chuteWindPositions, 3);
-    windPosAttr.setUsage(THREE.DynamicDrawUsage);
-    const windAlphaAttr = new THREE.BufferAttribute(this.chuteWindAlphas, 1);
-    windAlphaAttr.setUsage(THREE.DynamicDrawUsage);
-    this.chuteWindGeometry.setAttribute('position', windPosAttr);
-    this.chuteWindGeometry.setAttribute('aAlpha', windAlphaAttr);
-
-    this.chuteWindMat = new THREE.ShaderMaterial({
+    const shadowGeo = new THREE.PlaneGeometry(24, 24);
+    shadowGeo.rotateX(-Math.PI / 2);
+    this.chuteShadowMat = new THREE.MeshBasicMaterial({
+      map: createChuteShadowTexture(),
       transparent: true,
+      opacity: 0,
       depthWrite: false,
-      fog: false,
-      uniforms: {
-        uColor: { value: new THREE.Color(0xeef6ff) },
-        uOpacity: { value: 0.36 },
-      },
-      vertexShader: /* glsl */ `
-        attribute float aAlpha;
-        varying float vAlpha;
-
-        void main() {
-          vAlpha = aAlpha;
-          gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
-        }
-      `,
-      fragmentShader: /* glsl */ `
-        varying float vAlpha;
-        uniform vec3 uColor;
-        uniform float uOpacity;
-
-        void main() {
-          float alpha = vAlpha * uOpacity;
-          if (alpha <= 0.004) discard;
-          gl_FragColor = vec4(uColor, alpha);
-        }
-      `,
+      polygonOffset: true,
+      polygonOffsetFactor: -2,
+      polygonOffsetUnits: -2,
     });
+    this.chuteShadowMesh = new THREE.Mesh(shadowGeo, this.chuteShadowMat);
+    this.chuteShadowMesh.renderOrder = 5;
+    this.chuteShadowMesh.visible = false;
+    this.root.add(this.chuteShadowMesh);
 
-    this.chuteWindLines = new THREE.LineSegments(this.chuteWindGeometry, this.chuteWindMat);
-    this.chuteWindLines.frustumCulled = false;
-    this.chuteWindLines.visible = false;
-    this.root.add(this.chuteWindLines);
+    // Match exact canopy apex vent positions from aurora3.ts (parachutes y=4.35, lineLength=9.5, radius=3.15*0.82, spread~0.35)
+    const apexDist = 9.5 + 3.15 * 0.82 * Math.cos(0.08);
+    const spreadAngle = 0.35;
+    const apexRadial = apexDist * Math.sin(spreadAngle);
+    const apexY = 4.35 + apexDist * Math.cos(spreadAngle);
+    this.chuteApexOffsets = [0, 1, 2].map((i) => {
+      const az = (i * Math.PI * 2) / 3 + Math.PI / 6;
+      return new THREE.Vector3(Math.cos(az) * apexRadial, apexY, -Math.sin(az) * apexRadial);
+    });
   }
 
   private spawnSmoke(
@@ -1234,7 +1245,10 @@ export class FlightEffects {
     }
     this.sparkInstanced.instanceMatrix.needsUpdate = true;
     this.resetTrajectoryRibbon();
-    this.chuteWindLines.visible = false;
+    this.chuteShadowMesh.visible = false;
+    this.chuteShadowMat.opacity = 0;
+    this.landedShadowAge = 0;
+    this.chuteApexIndex = 0;
     this.emitAccumSmoke = 0;
     this.emitAccumSpark = 0;
     this.emitAccumCryo = 0;
@@ -1246,6 +1260,8 @@ export class FlightEffects {
     this.trailCount = 0;
     this.trailSampleAccum = 0;
     this.trailFade = 0;
+    this.wasTrailEmitting = false;
+    this.trailMat.uniforms.uOpacity.value = 0;
     this.trailMesh.visible = false;
     this.trailAlphas.fill(0);
     this.trailGeometry.attributes.aAlpha.needsUpdate = true;
@@ -1267,6 +1283,8 @@ export class FlightEffects {
       verticalSpeedMps?: number;
       horizontalSpeedMps?: number;
       pitchRad?: number;
+      sunDir?: THREE.Vector3;
+      chuteReefFactor?: number;
       spec: RocketSpec;
     }
   ): void {
@@ -1283,6 +1301,8 @@ export class FlightEffects {
       verticalSpeedMps,
       horizontalSpeedMps,
       pitchRad,
+      sunDir,
+      chuteReefFactor,
       spec,
     } = params;
     const safeDt = Math.min(Math.max(dt, 0), 0.05);
@@ -1290,7 +1310,7 @@ export class FlightEffects {
     this.stage1Radius = spec.stages[0].radiusM;
     const vacuumFactor = THREE.MathUtils.clamp((altitudeMeters - 22_000) / 55_000, 0, 1);
 
-    // 0. Dynamic 3D trajectory tracing ribbon & parachute slipstream wind streaks
+    // 0. Dynamic 3D trajectory tracing ribbon, final-approach chute shadow & apex-vent air wisps
     this.updateTrajectoryRibbon(
       safeDt,
       timeSec,
@@ -1306,7 +1326,16 @@ export class FlightEffects {
       pitchRad,
       spec
     );
-    this.updateChuteWind(safeDt, timeSec, phase, altitudeMeters, verticalSpeedMps);
+    this.updateChuteShadowAndWisps(
+      safeDt,
+      phase,
+      altitudeMeters,
+      rocketWorldPos,
+      rocketQuat,
+      verticalSpeedMps,
+      sunDir,
+      chuteReefFactor
+    );
 
     // 1. Multi-layer volumetric rocket fire (attached in rocket local frame so it tilts sideways seamlessly!)
     const showPlume =
@@ -1733,178 +1762,208 @@ export class FlightEffects {
       visSpeed = 135 + 45 * reentryHeat;
     }
 
-    // 2. Emitter world position, cross-section width profile, and phase shader targets
-    let headW = 2.6;
-    let tailW = 10.0;
-    let emitAlpha = 1.0;
-    let targetOpacity = 0.48;
-    let targetPulseStrength = 0.1;
-    let targetPulseFreq = 18.0;
-    let targetPulseSpeed = 6.5;
-    let targetDashMode = 0.0;
-    let targetBoost = 1.08;
-
-    if (isAscent) {
-      this.tmpTrailPos.set(0, activePlumeY - 2.2, 0).applyQuaternion(rocketQuat).add(rocketWorldPos);
-
-      // Smoothly transition from atmospheric sunlit smoke contrail (<40 km) to pearlescent space trace (>=40 km)
-      const spaceBlend = THREE.MathUtils.smoothstep(altitudeMeters, 32_000, 48_000);
-      headW = THREE.MathUtils.lerp(2.6, 2.2, spaceBlend);
-      tailW = THREE.MathUtils.lerp(10.0, 5.5, spaceBlend);
-      targetOpacity = THREE.MathUtils.lerp(0.48, 0.42, spaceBlend);
-
-      // Warm sunlit white-amber (#fff1d4 -> #e8dfd2) blending to luminous pearlescent silver-gold (#ffedc2 -> #cde0ff)
-      this.trailTargetColorHead.setRGB(
-        THREE.MathUtils.lerp(1.0, 1.0, spaceBlend),
-        THREE.MathUtils.lerp(0.945, 0.93, spaceBlend),
-        THREE.MathUtils.lerp(0.83, 0.76, spaceBlend)
-      );
-      this.trailTargetColorTail.setRGB(
-        THREE.MathUtils.lerp(0.91, 0.8, spaceBlend),
-        THREE.MathUtils.lerp(0.875, 0.88, spaceBlend),
-        THREE.MathUtils.lerp(0.825, 1.0, spaceBlend)
-      );
-
-      targetPulseStrength = THREE.MathUtils.lerp(0.08, 0.28, spaceBlend);
-      targetPulseFreq = 18.0;
-      targetPulseSpeed = 7.0;
-      targetDashMode = 0.0;
-      targetBoost = THREE.MathUtils.lerp(1.06, 1.28, spaceBlend);
-
-      // Soften slightly during brief Stage 2 separation coast & ramp smoothly right above pad
-      if (throttle < 0.05) {
-        emitAlpha *= 0.28;
-        headW *= 0.65;
-      }
-      if (altitudeMeters < 22) {
-        emitAlpha *= THREE.MathUtils.clamp((altitudeMeters - 2) / 20, 0, 1);
-      }
-    } else if (isOrbit) {
-      // Anchor behind capsule COM along -velDir so slow capsule roll never wobbles the orbital trace
-      const capsuleHalfH = spec.stages[2].heightM * 0.48;
-      this.tmpTrailPos.set(0, capsuleHalfH, 0).applyQuaternion(rocketQuat).add(rocketWorldPos);
-      this.tmpTrailPos.x -= dirX * 2.1;
-      this.tmpTrailPos.y -= dirY * 2.1;
-
-      headW = 0.55;
-      tailW = 1.1;
-      emitAlpha = 1.0;
-      targetOpacity = 0.28;
-      this.trailTargetColorHead.setHex(0xd8eeff);
-      this.trailTargetColorTail.setHex(0xa8d4ff);
-      targetPulseStrength = 0.64;
-      targetPulseFreq = 26.0;
-      targetPulseSpeed = 7.5;
-      targetDashMode = 1.0;
-      targetBoost = 1.32;
-    } else if (isReentry) {
-      const capsuleHalfH = spec.stages[2].heightM * 0.48;
-      this.tmpTrailPos.set(0, capsuleHalfH, 0).applyQuaternion(rocketQuat).add(rocketWorldPos);
-      this.tmpTrailPos.x -= dirX * 1.9;
-      this.tmpTrailPos.y -= dirY * 1.9;
-
-      headW = THREE.MathUtils.lerp(1.1, 2.5, reentryHeat);
-      tailW = THREE.MathUtils.lerp(2.8, 6.4, reentryHeat);
-      emitAlpha = THREE.MathUtils.lerp(0.38, 1.0, Math.max(0.12, reentryHeat));
-      targetOpacity = THREE.MathUtils.lerp(0.2, 0.58, reentryHeat);
-      this.trailTargetColorHead.setHex(0xffe8a6);
-      this.trailTargetColorTail.setHex(0xff6a18);
-      targetPulseStrength = 0.34;
-      targetPulseFreq = 20.0;
-      targetPulseSpeed = 16.0;
-      targetDashMode = 0.0;
-      targetBoost = 1.55;
-    }
-
-    // 3. Smoothly blend shader uniforms for seamless transitions across flight phases
-    const uBlend = Math.min(1, dt * 4.8);
-    this.trailFade = Math.min(1, this.trailFade + dt * 3.0);
-    this.trailMat.uniforms.uTime.value = timeSec;
-    (this.trailMat.uniforms.uColorHead.value as THREE.Color).lerp(this.trailTargetColorHead, uBlend);
-    (this.trailMat.uniforms.uColorTail.value as THREE.Color).lerp(this.trailTargetColorTail, uBlend);
-    this.trailMat.uniforms.uOpacity.value = THREE.MathUtils.lerp(
-      this.trailMat.uniforms.uOpacity.value as number,
-      targetOpacity * this.trailFade,
-      uBlend
-    );
-    this.trailMat.uniforms.uPulseStrength.value = THREE.MathUtils.lerp(
-      this.trailMat.uniforms.uPulseStrength.value as number,
-      targetPulseStrength,
-      uBlend
-    );
-    this.trailMat.uniforms.uPulseFreq.value = THREE.MathUtils.lerp(
-      this.trailMat.uniforms.uPulseFreq.value as number,
-      targetPulseFreq,
-      uBlend
-    );
-    this.trailMat.uniforms.uPulseSpeed.value = THREE.MathUtils.lerp(
-      this.trailMat.uniforms.uPulseSpeed.value as number,
-      targetPulseSpeed,
-      uBlend
-    );
-    this.trailMat.uniforms.uDashMode.value = THREE.MathUtils.lerp(
-      this.trailMat.uniforms.uDashMode.value as number,
-      targetDashMode,
-      uBlend
-    );
-    this.trailMat.uniforms.uAdditiveBoost.value = THREE.MathUtils.lerp(
-      this.trailMat.uniforms.uAdditiveBoost.value as number,
-      targetBoost,
-      uBlend
-    );
-
-    // 4. Advect all active ring-buffered spine points backward by (-vx_vis * dt, -vy_vis * dt, 0)
+    // 2. Gate emission during ascent MECO / staging coast so a ribbon never skewers the detached booster
     const segs = this.trailSegments;
     const advX = dirX * visSpeed * dt;
     const advY = dirY * visSpeed * dt;
     const clampPadFloor = altitudeMeters < 600;
     const floorY = -altitudeMeters + 0.5;
+    const shouldEmit = !isAscent || throttle >= 0.05;
 
-    for (let i = 0; i < this.trailCount; i++) {
-      const idx = (this.trailHead + i) % segs;
-      this.trailSpineX[idx] -= advX;
-      let ny = this.trailSpineY[idx] - advY;
-      if (clampPadFloor && ny < floorY) {
-        ny = floorY;
+    if (!shouldEmit) {
+      this.wasTrailEmitting = false;
+      if (this.trailCount < 2 || !this.trailMesh.visible) {
+        return;
       }
-      this.trailSpineY[idx] = ny;
-    }
-
-    // 5. Fixed-interval sampling into the ring buffer + live head lock (frame-rate independent length!)
-    if (this.trailCount === 0) {
-      this.trailHead = 0;
-      this.trailCount = 1;
-      this.trailSampleAccum = 0;
-      this.trailSpineX[0] = this.tmpTrailPos.x;
-      this.trailSpineY[0] = this.tmpTrailPos.y;
-      this.trailSpineZ[0] = this.tmpTrailPos.z;
-      this.trailSpineHeadW[0] = headW;
-      this.trailSpineTailW[0] = tailW;
-      this.trailSpineAlpha[0] = emitAlpha;
+      this.trailFade = Math.max(0, this.trailFade - dt * 3.4);
+      this.trailMat.uniforms.uTime.value = timeSec;
+      this.trailMat.uniforms.uOpacity.value =
+        (this.trailMat.uniforms.uOpacity.value as number) * Math.max(0, 1 - dt * 4.2);
+      if (this.trailFade <= 0.004 || (this.trailMat.uniforms.uOpacity.value as number) <= 0.003) {
+        this.resetTrajectoryRibbon();
+        return;
+      }
+      // Advect detached Stage 1 trail backward away from the upper stage while it fades cleanly out
+      for (let i = 0; i < this.trailCount; i++) {
+        const idx = (this.trailHead + i) % segs;
+        this.trailSpineX[idx] -= advX;
+        let ny = this.trailSpineY[idx] - advY;
+        if (clampPadFloor && ny < floorY) {
+          ny = floorY;
+        }
+        this.trailSpineY[idx] = ny;
+      }
     } else {
-      this.trailSampleAccum += dt;
-      let steps = 0;
-      while (this.trailSampleAccum >= this.trailSampleDt && steps < 4) {
-        this.trailSampleAccum -= this.trailSampleDt;
-        steps++;
-        this.trailHead = (this.trailHead - 1 + segs) % segs;
+      if (!this.wasTrailEmitting) {
+        // Hard break before resuming emission so no ribbon triangle bridges across a detached Stage 1 booster
+        this.resetTrajectoryRibbon();
+        this.wasTrailEmitting = true;
+      }
+
+      // Emitter world position, cross-section width profile, and phase shader targets
+      let headW = 2.1;
+      let tailW = 11.5;
+      let emitAlpha = 1.0;
+      let targetOpacity = 0.28;
+      let targetPulseStrength = 0.14;
+      let targetPulseFreq = 18.0;
+      let targetPulseSpeed = 6.5;
+      let targetDashMode = 0.0;
+      let targetBoost = 0.92;
+
+      if (isAscent) {
+        this.tmpTrailPos.set(0, activePlumeY - 2.2, 0).applyQuaternion(rocketQuat).add(rocketWorldPos);
+
+        // Smoothly transition from soft sunlit atmospheric contrail (<40 km) to wispy pearlescent space trace (>=40 km)
+        const spaceBlend = THREE.MathUtils.smoothstep(altitudeMeters, 32_000, 48_000);
+        headW = THREE.MathUtils.lerp(2.1, 1.75, spaceBlend);
+        tailW = THREE.MathUtils.lerp(11.5, 6.2, spaceBlend);
+        targetOpacity = THREE.MathUtils.lerp(0.28, 0.24, spaceBlend);
+
+        // Warm sunlit white-amber (#fff1d4 -> #e8dfd2) blending to luminous pearlescent silver-gold (#ffedc2 -> #cde0ff)
+        this.trailTargetColorHead.setRGB(
+          THREE.MathUtils.lerp(1.0, 1.0, spaceBlend),
+          THREE.MathUtils.lerp(0.945, 0.93, spaceBlend),
+          THREE.MathUtils.lerp(0.83, 0.76, spaceBlend)
+        );
+        this.trailTargetColorTail.setRGB(
+          THREE.MathUtils.lerp(0.91, 0.8, spaceBlend),
+          THREE.MathUtils.lerp(0.875, 0.88, spaceBlend),
+          THREE.MathUtils.lerp(0.825, 1.0, spaceBlend)
+        );
+
+        targetPulseStrength = THREE.MathUtils.lerp(0.14, 0.26, spaceBlend);
+        targetPulseFreq = 18.0;
+        targetPulseSpeed = 7.0;
+        targetDashMode = 0.0;
+        targetBoost = THREE.MathUtils.lerp(0.92, 1.08, spaceBlend);
+
+        // Ramp smoothly during engine spool-up and right above the pad
+        emitAlpha *= THREE.MathUtils.clamp((throttle - 0.05) / 0.35, 0, 1);
+        if (altitudeMeters < 22) {
+          emitAlpha *= THREE.MathUtils.clamp((altitudeMeters - 2) / 20, 0, 1);
+        }
+      } else if (isOrbit) {
+        // Anchor behind capsule COM along -velDir so slow capsule roll never wobbles the orbital trace
+        const capsuleHalfH = spec.stages[2].heightM * 0.48;
+        this.tmpTrailPos.set(0, capsuleHalfH, 0).applyQuaternion(rocketQuat).add(rocketWorldPos);
+        this.tmpTrailPos.x -= dirX * 2.1;
+        this.tmpTrailPos.y -= dirY * 2.1;
+
+        headW = 0.55;
+        tailW = 1.1;
+        emitAlpha = 1.0;
+        targetOpacity = 0.28;
+        this.trailTargetColorHead.setHex(0xd8eeff);
+        this.trailTargetColorTail.setHex(0xa8d4ff);
+        targetPulseStrength = 0.64;
+        targetPulseFreq = 26.0;
+        targetPulseSpeed = 7.5;
+        targetDashMode = 1.0;
+        targetBoost = 1.32;
+      } else if (isReentry) {
+        const capsuleHalfH = spec.stages[2].heightM * 0.48;
+        this.tmpTrailPos.set(0, capsuleHalfH, 0).applyQuaternion(rocketQuat).add(rocketWorldPos);
+        this.tmpTrailPos.x -= dirX * 1.9;
+        this.tmpTrailPos.y -= dirY * 1.9;
+
+        headW = THREE.MathUtils.lerp(1.1, 2.5, reentryHeat);
+        tailW = THREE.MathUtils.lerp(2.8, 6.4, reentryHeat);
+        emitAlpha = THREE.MathUtils.lerp(0.38, 1.0, Math.max(0.12, reentryHeat));
+        targetOpacity = THREE.MathUtils.lerp(0.2, 0.58, reentryHeat);
+        this.trailTargetColorHead.setHex(0xffe8a6);
+        this.trailTargetColorTail.setHex(0xff6a18);
+        targetPulseStrength = 0.34;
+        targetPulseFreq = 20.0;
+        targetPulseSpeed = 16.0;
+        targetDashMode = 0.0;
+        targetBoost = 1.55;
+      }
+
+      // 3. Smoothly blend shader uniforms for seamless transitions across flight phases
+      const uBlend = Math.min(1, dt * 4.8);
+      this.trailFade = Math.min(1, this.trailFade + dt * 3.0);
+      this.trailMat.uniforms.uTime.value = timeSec;
+      (this.trailMat.uniforms.uColorHead.value as THREE.Color).lerp(this.trailTargetColorHead, uBlend);
+      (this.trailMat.uniforms.uColorTail.value as THREE.Color).lerp(this.trailTargetColorTail, uBlend);
+      this.trailMat.uniforms.uOpacity.value = THREE.MathUtils.lerp(
+        this.trailMat.uniforms.uOpacity.value as number,
+        targetOpacity * this.trailFade,
+        uBlend
+      );
+      this.trailMat.uniforms.uPulseStrength.value = THREE.MathUtils.lerp(
+        this.trailMat.uniforms.uPulseStrength.value as number,
+        targetPulseStrength,
+        uBlend
+      );
+      this.trailMat.uniforms.uPulseFreq.value = THREE.MathUtils.lerp(
+        this.trailMat.uniforms.uPulseFreq.value as number,
+        targetPulseFreq,
+        uBlend
+      );
+      this.trailMat.uniforms.uPulseSpeed.value = THREE.MathUtils.lerp(
+        this.trailMat.uniforms.uPulseSpeed.value as number,
+        targetPulseSpeed,
+        uBlend
+      );
+      this.trailMat.uniforms.uDashMode.value = THREE.MathUtils.lerp(
+        this.trailMat.uniforms.uDashMode.value as number,
+        targetDashMode,
+        uBlend
+      );
+      this.trailMat.uniforms.uAdditiveBoost.value = THREE.MathUtils.lerp(
+        this.trailMat.uniforms.uAdditiveBoost.value as number,
+        targetBoost,
+        uBlend
+      );
+
+      // 4. Advect all active ring-buffered spine points backward by (-vx_vis * dt, -vy_vis * dt, 0)
+      for (let i = 0; i < this.trailCount; i++) {
+        const idx = (this.trailHead + i) % segs;
+        this.trailSpineX[idx] -= advX;
+        let ny = this.trailSpineY[idx] - advY;
+        if (clampPadFloor && ny < floorY) {
+          ny = floorY;
+        }
+        this.trailSpineY[idx] = ny;
+      }
+
+      // 5. Fixed-interval sampling into the ring buffer + live head lock (frame-rate independent length!)
+      if (this.trailCount === 0) {
+        this.trailHead = 0;
+        this.trailCount = 1;
+        this.trailSampleAccum = 0;
+        this.trailSpineX[0] = this.tmpTrailPos.x;
+        this.trailSpineY[0] = this.tmpTrailPos.y;
+        this.trailSpineZ[0] = this.tmpTrailPos.z;
+        this.trailSpineHeadW[0] = headW;
+        this.trailSpineTailW[0] = tailW;
+        this.trailSpineAlpha[0] = emitAlpha;
+      } else {
+        this.trailSampleAccum += dt;
+        let steps = 0;
+        while (this.trailSampleAccum >= this.trailSampleDt && steps < 4) {
+          this.trailSampleAccum -= this.trailSampleDt;
+          steps++;
+          this.trailHead = (this.trailHead - 1 + segs) % segs;
+          this.trailSpineX[this.trailHead] = this.tmpTrailPos.x;
+          this.trailSpineY[this.trailHead] = this.tmpTrailPos.y;
+          this.trailSpineZ[this.trailHead] = this.tmpTrailPos.z;
+          this.trailSpineHeadW[this.trailHead] = headW;
+          this.trailSpineTailW[this.trailHead] = tailW;
+          this.trailSpineAlpha[this.trailHead] = emitAlpha;
+          if (this.trailCount < segs) {
+            this.trailCount++;
+          }
+        }
+        // Keep newest head vertex glued smoothly to emitter every single frame
         this.trailSpineX[this.trailHead] = this.tmpTrailPos.x;
         this.trailSpineY[this.trailHead] = this.tmpTrailPos.y;
         this.trailSpineZ[this.trailHead] = this.tmpTrailPos.z;
         this.trailSpineHeadW[this.trailHead] = headW;
         this.trailSpineTailW[this.trailHead] = tailW;
         this.trailSpineAlpha[this.trailHead] = emitAlpha;
-        if (this.trailCount < segs) {
-          this.trailCount++;
-        }
       }
-      // Keep newest head vertex glued smoothly to emitter every single frame
-      this.trailSpineX[this.trailHead] = this.tmpTrailPos.x;
-      this.trailSpineY[this.trailHead] = this.tmpTrailPos.y;
-      this.trailSpineZ[this.trailHead] = this.tmpTrailPos.z;
-      this.trailSpineHeadW[this.trailHead] = headW;
-      this.trailSpineTailW[this.trailHead] = tailW;
-      this.trailSpineAlpha[this.trailHead] = emitAlpha;
     }
 
     if (this.trailCount < 2) {
@@ -1980,7 +2039,7 @@ export class FlightEffects {
       const width = THREE.MathUtils.lerp(
         this.trailSpineHeadW[idx],
         this.trailSpineTailW[idx],
-        Math.pow(ageFrac, 0.78)
+        Math.pow(ageFrac, 0.72)
       );
       const hw = width * 0.5;
       const alpha = i <= lastValid ? this.trailSpineAlpha[idx] : 0;
@@ -2014,94 +2073,90 @@ export class FlightEffects {
     this.trailGeometry.attributes.aAlpha.needsUpdate = true;
   }
 
-  private updateChuteWind(
+  private updateChuteShadowAndWisps(
     dt: number,
-    timeSec: number,
     phase: FlightPhase,
     altitudeMeters: number,
-    verticalSpeedMps: number | undefined
+    rocketWorldPos: THREE.Vector3,
+    rocketQuat: THREE.Quaternion,
+    verticalSpeedMps: number | undefined,
+    sunDir: THREE.Vector3 | undefined,
+    chuteReefFactor: number | undefined
   ): void {
-    if (phase !== 'CHUTE_DESCENT') {
-      this.chuteWindLines.visible = false;
-      return;
-    }
+    const reef = THREE.MathUtils.clamp(chuteReefFactor ?? 1, 0, 1);
 
-    // Fade out cleanly right before splashdown / touchdown (altitudeMeters < 12)
-    const altFade = THREE.MathUtils.clamp((altitudeMeters - 2) / 10, 0, 1);
-    if (altFade <= 0.01) {
-      this.chuteWindLines.visible = false;
-      return;
-    }
+    // 1. Soft final-approach triple-canopy shadow on ground/water (< 180 m in CHUTE_DESCENT, fading out in LANDED)
+    if (phase === 'CHUTE_DESCENT' && altitudeMeters < 180) {
+      this.landedShadowAge = 0;
+      const altT = THREE.MathUtils.clamp(altitudeMeters / 180, 0, 1);
+      const sun =
+        sunDir && sunDir.lengthSq() > 1e-6 ? this.tmpSunDir.copy(sunDir).normalize() : this.defaultSunDir;
+      const sunHorizLen = Math.hypot(sun.x, sun.z);
+      const offsetDist = THREE.MathUtils.clamp(altitudeMeters * 0.048, 0, 7.2);
+      const offX = sunHorizLen > 1e-4 ? (-sun.x / sunHorizLen) * offsetDist : 0;
+      const offZ = sunHorizLen > 1e-4 ? (-sun.z / sunHorizLen) * offsetDist : 0;
 
-    this.chuteWindLines.visible = true;
+      const scale = THREE.MathUtils.lerp(0.95, 2.1, altT) * THREE.MathUtils.lerp(0.72, 1.0, reef);
+      const opacity = 0.58 * Math.pow(1 - altT, 1.35) * THREE.MathUtils.lerp(0.65, 1.0, reef);
 
-    const absVy = Math.abs(verticalSpeedMps ?? 28);
-    // Proportional visual scroll speed clamped cleanly to 14..45 m/s
-    const baseScroll = THREE.MathUtils.clamp(14 + (absVy - 14) * 0.52, 14, 45);
-    const speedNorm = THREE.MathUtils.clamp((baseScroll - 14) / 31, 0, 1);
-    const globalSwayX = Math.sin(timeSec * 0.72) * 0.52;
-    const globalSwayZ = Math.cos(timeSec * 0.58) * 0.36;
-
-    const count = this.chuteWindCount;
-    for (let i = 0; i < count; i++) {
-      let y = this.chuteWindY[i] + baseScroll * this.chuteWindSpeedMult[i] * dt;
-      if (y > 26) {
-        y = -12 + ((y - 26) % 38);
+      this.tmpTrailDir.set(1, 0, 0).applyQuaternion(rocketQuat);
+      this.chuteShadowMesh.rotation.y = Math.atan2(-this.tmpTrailDir.z, this.tmpTrailDir.x) + Math.PI;
+      this.chuteShadowMesh.position.set(rocketWorldPos.x + offX, -altitudeMeters + 0.18, rocketWorldPos.z + offZ);
+      this.chuteShadowMesh.scale.setScalar(scale);
+      this.chuteShadowMat.opacity = opacity;
+      this.chuteShadowMesh.visible = opacity > 0.004;
+    } else if (phase === 'LANDED') {
+      this.landedShadowAge += dt;
+      const landedFade = 1 - THREE.MathUtils.smoothstep(this.landedShadowAge, 0.25, 3.6);
+      const opacity = 0.58 * landedFade;
+      if (opacity > 0.004) {
+        const scale = THREE.MathUtils.lerp(0.95, 0.76, 1 - landedFade);
+        this.chuteShadowMesh.position.set(rocketWorldPos.x, -altitudeMeters + 0.18, rocketWorldPos.z);
+        this.chuteShadowMesh.scale.setScalar(scale);
+        this.chuteShadowMat.opacity = opacity;
+        this.chuteShadowMesh.visible = true;
+      } else {
+        this.chuteShadowMesh.visible = false;
+        this.chuteShadowMat.opacity = 0;
       }
-      this.chuteWindY[i] = y;
-
-      const angle = this.chuteWindAngle[i];
-      const r = this.chuteWindRadius[i];
-      const ph = this.chuteWindPhase[i];
-      const swayX = globalSwayX + Math.sin(timeSec * 1.65 + ph) * 0.65;
-      const swayZ = globalSwayZ + Math.cos(timeSec * 1.35 + ph) * 0.45;
-
-      const x = Math.cos(angle) * r + swayX;
-      const z = Math.sin(angle) * r + swayZ;
-      const len = this.chuteWindLen[i] * (0.72 + 0.58 * speedNorm);
-
-      // Smooth fade at bottom (-12..-5) and top (+19..+26) so wrapping never pops
-      const edgeFade =
-        THREE.MathUtils.smoothstep(y, -12, -5) * (1 - THREE.MathUtils.smoothstep(y, 19, 26));
-
-      const v0 = i * 2;
-      const p0 = v0 * 3;
-      this.chuteWindPositions[p0] = x - swayX * 0.16;
-      this.chuteWindPositions[p0 + 1] = y - len;
-      this.chuteWindPositions[p0 + 2] = z - swayZ * 0.16;
-
-      this.chuteWindPositions[p0 + 3] = x;
-      this.chuteWindPositions[p0 + 4] = y;
-      this.chuteWindPositions[p0 + 5] = z;
-
-      this.chuteWindAlphas[v0] = 0.06 * edgeFade;
-      this.chuteWindAlphas[v0 + 1] = 0.92 * edgeFade;
+    } else {
+      this.landedShadowAge = 0;
+      this.chuteShadowMesh.visible = false;
+      this.chuteShadowMat.opacity = 0;
     }
 
-    this.chuteWindMat.uniforms.uOpacity.value = (0.24 + 0.22 * speedNorm) * altFade;
-    this.chuteWindGeometry.attributes.position.needsUpdate = true;
-    this.chuteWindGeometry.attributes.aAlpha.needsUpdate = true;
-
-    // Subtle upward-drifting atmospheric cloud / air wisps around the parachutes while altitude > 60 m
-    if (altitudeMeters > 60) {
-      this.emitAccumChuteWisp += dt * (9 + 6 * speedNorm);
+    // 2. Whisper-subtle canopy apex-vent air wisps strictly anchored to the 3 vents (no lines, no cage)
+    if (phase === 'CHUTE_DESCENT' && altitudeMeters > 8) {
+      const openScale = THREE.MathUtils.lerp(0.56, 1.0, reef);
+      const altFade = THREE.MathUtils.clamp((altitudeMeters - 8) / 24, 0, 1);
+      const absVy = Math.abs(verticalSpeedMps ?? 20);
+      const wispRate = (8.5 + 3.0 * reef) * altFade;
+      this.emitAccumChuteWisp += dt * wispRate;
       while (this.emitAccumChuteWisp >= 1) {
         this.emitAccumChuteWisp -= 1;
-        const a = Math.random() * Math.PI * 2;
-        const r = 5.5 + Math.random() * 12.5;
-        this.tmpPos.set(Math.cos(a) * r, -10 + Math.random() * 11, Math.sin(a) * r);
-        this.tmpVel.set(
-          globalSwayX * 2.2 + (Math.random() - 0.5) * 2.2,
-          baseScroll * (0.68 + Math.random() * 0.36),
-          globalSwayZ * 2.2 + (Math.random() - 0.5) * 2.2
+        const offset = this.chuteApexOffsets[this.chuteApexIndex++ % 3];
+        this.tmpPos.set(
+          offset.x * openScale + (Math.random() - 0.5) * 0.26,
+          offset.y + (Math.random() - 0.5) * 0.18,
+          offset.z * openScale + (Math.random() - 0.5) * 0.26
         );
+        this.tmpPos.applyQuaternion(rocketQuat).add(rocketWorldPos);
+
+        const upSpeed = THREE.MathUtils.clamp(absVy * 0.22, 2.8, 7.8) + Math.random() * 1.4;
+        this.tmpVel.set(
+          (Math.random() - 0.5) * 1.15,
+          upSpeed,
+          (Math.random() - 0.5) * 1.15
+        );
+        this.tmpVel.applyQuaternion(rocketQuat);
+
         this.spawnSmoke(
           this.tmpPos,
           this.tmpVel,
-          1.35 + Math.random() * 0.75,
-          3.2,
-          11.2,
-          0.22,
+          0.56 + Math.random() * 0.18,
+          0.85 + Math.random() * 0.35,
+          2.9 + Math.random() * 1.1,
+          (0.08 + Math.random() * 0.06) * altFade,
           this.colorAirWisp
         );
       }

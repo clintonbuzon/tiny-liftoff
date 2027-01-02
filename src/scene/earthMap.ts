@@ -5,6 +5,9 @@ import earthNormalEastUrl from '../assets/earth/earth_normal_east.webp';
 import earthNormalWestUrl from '../assets/earth/earth_normal_west.webp';
 import earthSpecularUrl from '../assets/earth/earth_specular_2048.jpg';
 import earthWestUrl from '../assets/earth/earth_west_4096.webp';
+import luzonAlbedoUrl from '../assets/earth/luzon_2048.webp';
+import luzonNormalUrl from '../assets/earth/luzon_normal_1024.webp';
+import manilaBayAlbedoUrl from '../assets/earth/manila_bay_2048.webp';
 
 const loader = new THREE.TextureLoader();
 
@@ -13,6 +16,39 @@ const MASK_H = 256;
 let landMask: Uint8Array | null = null;
 let landMaskLoading = false;
 
+export interface GeoBounds {
+  lonMin: number;
+  lonMax: number;
+  latMin: number;
+  latMax: number;
+}
+
+export const LUZON_BOUNDS: GeoBounds = {
+  lonMin: 118.0,
+  lonMax: 125.0,
+  latMin: 11.5,
+  latMax: 18.5,
+};
+
+export const MANILA_BAY_BOUNDS: GeoBounds = {
+  lonMin: 120.25,
+  lonMax: 121.55,
+  latMin: 13.95,
+  latMax: 15.25,
+};
+
+export interface EarthTextureBundle {
+  westAlbedo: THREE.Texture;
+  eastAlbedo: THREE.Texture;
+  westNormal: THREE.Texture;
+  eastNormal: THREE.Texture;
+  specular: THREE.Texture;
+  luzonAlbedo: THREE.Texture;
+  luzonNormal: THREE.Texture;
+  manilaBayAlbedo: THREE.Texture;
+}
+
+/** @deprecated Prefer EarthTextureBundle / createEarthTextureBundle for new scene code. */
 export interface EarthHemisphereTextures {
   westMap: THREE.Texture;
   eastMap: THREE.Texture;
@@ -47,14 +83,12 @@ function ensureLandMaskLoaded(): void {
   img.src = earthSpecularUrl;
 }
 
-function configureHemisphereTexture(
+function configureEarthTexture(
   tex: THREE.Texture,
   isColor: boolean,
   maxAnisotropy: number
 ): THREE.Texture {
-  if (isColor) {
-    tex.colorSpace = THREE.SRGBColorSpace;
-  }
+  tex.colorSpace = isColor ? THREE.SRGBColorSpace : THREE.NoColorSpace;
   tex.wrapS = THREE.ClampToEdgeWrapping;
   tex.wrapT = THREE.ClampToEdgeWrapping;
   tex.minFilter = THREE.LinearMipmapLinearFilter;
@@ -65,25 +99,42 @@ function configureHemisphereTexture(
 }
 
 /**
- * True 8K (8192x4096 combined) dual-hemisphere NASA Blue Marble Next Generation textures
- * (West: lon -180..0, East: lon 0..+180) + matching hemisphere topography normal maps.
- * Each texture stays <= 4096x4096 so every mobile WebGL2 GPU renders at full sharpness
- * with ClampToEdgeWrapping for zero seam bleed at the prime meridian and antimeridian.
+ * Full offline satellite texture bundle:
+ * - Global 8K (8192x4096 combined) dual-hemisphere NASA Blue Marble Next Generation albedo & normals + specular mask
+ * - Regional Sentinel-2 cloudless 2024 Luzon (2048x2048) & Copernicus 30m DEM normal map (1024x1024)
+ * - High-resolution Manila Bay Sentinel-2 cloudless 2024 detail map (2048x2048)
+ */
+export function createEarthTextureBundle(maxAnisotropy = 8): EarthTextureBundle {
+  ensureLandMaskLoaded();
+  return {
+    westAlbedo: configureEarthTexture(loader.load(earthWestUrl), true, maxAnisotropy),
+    eastAlbedo: configureEarthTexture(loader.load(earthEastUrl), true, maxAnisotropy),
+    westNormal: configureEarthTexture(loader.load(earthNormalWestUrl), false, maxAnisotropy),
+    eastNormal: configureEarthTexture(loader.load(earthNormalEastUrl), false, maxAnisotropy),
+    specular: configureEarthTexture(loader.load(earthSpecularUrl), false, maxAnisotropy),
+    luzonAlbedo: configureEarthTexture(loader.load(luzonAlbedoUrl), true, maxAnisotropy),
+    luzonNormal: configureEarthTexture(loader.load(luzonNormalUrl), false, maxAnisotropy),
+    manilaBayAlbedo: configureEarthTexture(loader.load(manilaBayAlbedoUrl), true, maxAnisotropy),
+  };
+}
+
+/**
+ * @deprecated Prefer createEarthTextureBundle for global + regional satellite textures.
  */
 export function createEarthHemisphereTextures(maxAnisotropy = 8): EarthHemisphereTextures {
   ensureLandMaskLoaded();
   return {
-    westMap: configureHemisphereTexture(loader.load(earthWestUrl), true, maxAnisotropy),
-    eastMap: configureHemisphereTexture(loader.load(earthEastUrl), true, maxAnisotropy),
-    westNormal: configureHemisphereTexture(loader.load(earthNormalWestUrl), false, maxAnisotropy),
-    eastNormal: configureHemisphereTexture(loader.load(earthNormalEastUrl), false, maxAnisotropy),
+    westMap: configureEarthTexture(loader.load(earthWestUrl), true, maxAnisotropy),
+    eastMap: configureEarthTexture(loader.load(earthEastUrl), true, maxAnisotropy),
+    westNormal: configureEarthTexture(loader.load(earthNormalWestUrl), false, maxAnisotropy),
+    eastNormal: configureEarthTexture(loader.load(earthNormalEastUrl), false, maxAnisotropy),
   };
 }
 
 /**
  * Real NASA satellite global cloud cover layer (subtle transparent overlay).
  */
-export function createGlobalCloudsTexture(maxAnisotropy = 4): THREE.Texture {
+export function createGlobalCloudsTexture(maxAnisotropy = 8): THREE.Texture {
   const tex = loader.load(earthCloudsUrl);
   tex.colorSpace = THREE.SRGBColorSpace;
   tex.wrapS = THREE.RepeatWrapping;

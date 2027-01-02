@@ -38,5 +38,5 @@ Every decision must pass the **4-year-old test**:
 
 - Read [`GAME_DESIGN.md`](./GAME_DESIGN.md) and [`ARCHITECTURE.md`](./ARCHITECTURE.md) before writing code.
 - Always run TypeScript type-check (`npm run typecheck`), production web build (`npm run build`), and Capacitor sync (`npx cap sync android`) before committing.
-- Skip mobile browser QA for now—the user tests changes directly by downloading and playing the Android `.apk` artifact.
+- Before pushing major visual changes, run mobile portrait (`390×844`) browser visual QA across key flight milestones (`0 m` on pad, early/mid ascent at `2–35 km`, stage separation, `220 km` Orbit, and `CHUTE_DESCENT`) to verify lighting, framing, VFX, and HUD readability directly.
 - Keep `.github/workflows/android-ci.yml` fast and green so every push to `main` outputs a downloadable debug Android `.apk` artifact.

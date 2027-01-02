@@ -1000,11 +1000,18 @@ export const aurora3Spec: RocketSpec = {
     stage3.add(noseCap);
 
     // =========================================================================
-    // TRIPLE REALISTIC STRIPED PARACHUTES
+    // TRIPLE REALISTIC STRIPED RINGSAIL PARACHUTES (CLOTH SHADER + BACKLIT NYLON)
     // =========================================================================
-    const chuteCanopyMat = new THREE.MeshStandardMaterial({
+    const sharedClothUniforms = {
+      uTime: { value: 0 },
+      uAirspeed: { value: 18 },
+      uReef: { value: 1 },
+      uSunDir: { value: new THREE.Vector3(90, 95, 45).normalize() },
+    };
+
+    const baseChuteCanopyMat = new THREE.MeshStandardMaterial({
       map: chuteTex,
-      roughness: 0.8,
+      roughness: 0.78,
       metalness: 0.02,
       side: THREE.DoubleSide,
     });
@@ -1019,6 +1026,15 @@ export const aurora3Spec: RocketSpec = {
     const canopyRadius = 3.15;
     const lineLength = 9.5;
     const spreadAngle = 0.34;
+    const domeGeo = new THREE.SphereGeometry(
+      canopyRadius,
+      48,
+      20,
+      0,
+      Math.PI * 2,
+      0.08,
+      Math.PI * 0.44
+    );
 
     for (let i = 0; i < canopyCount; i++) {
       const az = (i * Math.PI * 2) / canopyCount + Math.PI / 6;
@@ -1029,16 +1045,87 @@ export const aurora3Spec: RocketSpec = {
       tiltedCluster.name = `chute-canopy-${i}`;
       tiltedCluster.rotation.z = -spreadAngle;
 
-      const domeGeo = new THREE.SphereGeometry(
-        canopyRadius,
-        36,
-        16,
-        0,
-        Math.PI * 2,
-        0.08,
-        Math.PI * 0.44
-      );
-      const dome = new THREE.Mesh(domeGeo, chuteCanopyMat);
+      const phaseOffset = i * 2.094;
+      const canopyMat = i === 0 ? baseChuteCanopyMat : baseChuteCanopyMat.clone();
+      canopyMat.customProgramCacheKey = () => 'aurora3-ringsail-cloth-v1';
+      canopyMat.onBeforeCompile = (shader) => {
+        shader.uniforms.uTime = sharedClothUniforms.uTime;
+        shader.uniforms.uAirspeed = sharedClothUniforms.uAirspeed;
+        shader.uniforms.uReef = sharedClothUniforms.uReef;
+        shader.uniforms.uSunDir = sharedClothUniforms.uSunDir;
+        shader.uniforms.uPhaseOffset = { value: phaseOffset };
+
+        shader.vertexShader = shader.vertexShader
+          .replace(
+            '#include <common>',
+            `#include <common>
+            uniform float uTime;
+            uniform float uAirspeed;
+            uniform float uReef;
+            uniform float uPhaseOffset;
+            varying vec3 vChuteWorldPos;`
+          )
+          .replace(
+            '#include <beginnormal_vertex>',
+            `#include <beginnormal_vertex>
+            {
+              float _rLen = max(length(position), 0.0001);
+              float _theta = acos(clamp(position.y / _rLen, -1.0, 1.0));
+              float _thetaNorm = clamp((_theta - 0.08) / (3.14159265 * 0.44), 0.0, 1.0);
+              float _azimuth = atan(position.z, position.x);
+              float _sin6 = sin(_azimuth * 6.0);
+              float _dGoreDaz = 6.0 * cos(_azimuth * 6.0) * (_sin6 / sqrt(_sin6 * _sin6 + 0.02));
+              float _goreSlope = _dGoreDaz * 0.11 * sin(_thetaNorm * 3.14159) * (0.35 + 0.65 * uReef);
+              vec3 _azTan = vec3(-sin(_azimuth), 0.0, cos(_azimuth));
+              objectNormal = normalize(objectNormal - _azTan * (_goreSlope * 0.24));
+            }`
+          )
+          .replace(
+            '#include <begin_vertex>',
+            `#include <begin_vertex>
+            {
+              float _rLen = max(length(transformed), 0.0001);
+              float _theta = acos(clamp(transformed.y / _rLen, -1.0, 1.0));
+              float _thetaNorm = clamp((_theta - 0.08) / (3.14159265 * 0.44), 0.0, 1.0);
+              float _azimuth = atan(transformed.z, transformed.x);
+              float _skirtMask = smoothstep(0.15, 1.0, _thetaNorm);
+
+              float goreBulge = abs(sin(_azimuth * 6.0)) * 0.11 * sin(_thetaNorm * 3.14159) * (0.35 + 0.65 * uReef);
+              float breathe = sin(uTime * 5.2 + uPhaseOffset) * 0.065 * _skirtMask;
+              float ripple = sin(_thetaNorm * 20.0 - uTime * (9.5 + clamp(uAirspeed, 0.0, 50.0) * 0.45) + _azimuth * 3.0) * 0.032 * _skirtMask;
+
+              float radialScale = 1.0 + goreBulge + breathe + ripple;
+              transformed.xz *= radialScale;
+              transformed.y += goreBulge * _rLen * 0.22;
+            }`
+          )
+          .replace(
+            '#include <project_vertex>',
+            `#include <project_vertex>
+            vChuteWorldPos = (modelMatrix * vec4(transformed, 1.0)).xyz;`
+          );
+
+        shader.fragmentShader = shader.fragmentShader
+          .replace(
+            '#include <common>',
+            `#include <common>
+            uniform vec3 uSunDir;
+            varying vec3 vChuteWorldPos;`
+          )
+          .replace(
+            '#include <opaque_fragment>',
+            `{
+              vec3 viewDir = normalize(cameraPosition - vChuteWorldPos);
+              float backlit = pow(clamp(dot(-uSunDir, viewDir), 0.0, 1.0), 2.8) * 0.32;
+              float ambientTrans = 0.12 * smoothstep(-0.05, 0.35, uSunDir.y);
+              vec3 warmSunTint = vec3(1.04, 0.94, 0.80);
+              outgoingLight += (backlit + ambientTrans) * diffuseColor.rgb * warmSunTint;
+            }
+            #include <opaque_fragment>`
+          );
+      };
+
+      const dome = new THREE.Mesh(domeGeo, canopyMat);
       dome.name = 'canopy-dome';
       dome.position.y = lineLength;
       dome.scale.set(1.0, 0.82, 1.0);
@@ -1069,6 +1156,20 @@ export const aurora3Spec: RocketSpec = {
     parachutes.visible = false;
     parachutes.scale.setScalar(0.001);
 
+    const updateChuteCloth = (
+      timeSec: number,
+      airspeedMps: number,
+      reefFactor: number,
+      sunDir: THREE.Vector3
+    ): void => {
+      sharedClothUniforms.uTime.value = timeSec;
+      sharedClothUniforms.uAirspeed.value = airspeedMps;
+      sharedClothUniforms.uReef.value = reefFactor;
+      if (sunDir.lengthSq() > 1e-6) {
+        sharedClothUniforms.uSunDir.value.copy(sunDir).normalize();
+      }
+    };
+
     return {
       stage1,
       stage2,
@@ -1081,6 +1182,7 @@ export const aurora3Spec: RocketSpec = {
         chuteCanopies,
         stage1Clamps,
         stage2Clamps,
+        updateChuteCloth,
       },
     };
   },
