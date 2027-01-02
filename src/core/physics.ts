@@ -62,6 +62,10 @@ export class FlightPhysics {
     this.spec = spec;
   }
 
+  public setSpec(spec: RocketSpec): void {
+    this.spec = spec;
+  }
+
   public async init(): Promise<void> {
     await RAPIER.init();
     this.createWorld();

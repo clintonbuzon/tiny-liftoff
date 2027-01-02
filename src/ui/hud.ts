@@ -3,7 +3,44 @@ import type { FlightPhase, FlightSnapshot, PrimaryAction } from '../core/stateMa
 export interface HudCallbacks {
   onPrimaryAction: () => void;
   onToggleMute: () => void;
+  onSelectRocket?: (id: string) => void;
 }
+
+export type RocketIconKey = 'aurora3' | 'saturnV' | 'falcon9';
+
+const ROCKET_ICONS: Record<RocketIconKey, string> = {
+  aurora3: `<svg viewBox="0 0 40 40" fill="none" aria-hidden="true">
+    <path d="M20 3.5C17 7.4 15.8 11.6 15.6 15.8H24.4C24.2 11.6 23 7.4 20 3.5Z" fill="currentColor"/>
+    <path d="M15.6 16.6H24.4V21H15.6V16.6Z" fill="currentColor" opacity="0.9"/>
+    <rect x="15.3" y="21.4" width="9.4" height="1.4" rx="0.7" fill="#f2c47c"/>
+    <path d="M15 23.2H25V33H15V23.2Z" fill="currentColor"/>
+    <path d="M15 27.6L10.4 33.4V35.2L15 33.2V27.6Z" fill="currentColor" opacity="0.86"/>
+    <path d="M25 27.6L29.6 33.4V35.2L25 33.2V27.6Z" fill="currentColor" opacity="0.86"/>
+    <path d="M17.2 33.2H22.8L21.9 36.2H18.1L17.2 33.2Z" fill="#f2c47c"/>
+  </svg>`,
+
+  saturnV: `<svg viewBox="0 0 40 40" fill="none" aria-hidden="true">
+    <path d="M20 2L18.8 6.5H21.2L20 2Z" fill="currentColor"/>
+    <path d="M17.8 6.8H22.2L23.4 13.4H16.6L17.8 6.8Z" fill="currentColor" opacity="0.92"/>
+    <path d="M16.5 14H23.5L25 18.8H15L16.5 14Z" fill="currentColor"/>
+    <rect x="14.9" y="19.2" width="10.2" height="1.3" rx="0.6" fill="#f2c47c"/>
+    <path d="M14.7 20.9H25.3V33.4H14.7V20.9Z" fill="currentColor"/>
+    <path d="M14.7 29L9.4 33.6V35.4H14.7V29Z" fill="currentColor" opacity="0.86"/>
+    <path d="M25.3 29L30.6 33.6V35.4H25.3V29Z" fill="currentColor" opacity="0.86"/>
+    <path d="M15.8 33.6H24.2L23.6 36.2H16.4L15.8 33.6Z" fill="#f2c47c"/>
+  </svg>`,
+
+  falcon9: `<svg viewBox="0 0 40 40" fill="none" aria-hidden="true">
+    <path d="M20 3C16.8 5.2 15.8 8.4 15.8 12.2L17.2 14.3H22.8L24.2 12.2C24.2 8.4 23.2 5.2 20 3Z" fill="currentColor"/>
+    <rect x="17.2" y="14.9" width="5.6" height="1.3" rx="0.6" fill="#f2c47c"/>
+    <path d="M17.2 16.6H22.8V33.4H17.2V16.6Z" fill="currentColor"/>
+    <rect x="15.2" y="17.2" width="1.8" height="1.6" rx="0.4" fill="currentColor" opacity="0.88"/>
+    <rect x="23" y="17.2" width="1.8" height="1.6" rx="0.4" fill="currentColor" opacity="0.88"/>
+    <path d="M17.2 28.2L13.3 34.4L15.3 35.1L17.2 32.1V28.2Z" fill="currentColor" opacity="0.86"/>
+    <path d="M22.8 28.2L26.7 34.4L24.7 35.1L22.8 32.1V28.2Z" fill="currentColor" opacity="0.86"/>
+    <path d="M17.8 33.6H22.2L21.6 36.1H18.4L17.8 33.6Z" fill="#f2c47c"/>
+  </svg>`,
+};
 
 const ICONS = {
   launch: `<svg viewBox="0 0 48 48" fill="none" aria-hidden="true">
@@ -95,16 +132,21 @@ const ACTION_CONFIG: Record<
 
 export class Hud {
   private root: HTMLElement;
+  private callbacks: HudCallbacks;
   private altitudeText: HTMLElement;
   private phaseIconEl: HTMLElement;
   private fuelBarFill: HTMLElement;
   private fuelBarWrap: HTMLElement;
   private muteBtn: HTMLButtonElement;
   private countdownEl: HTMLElement;
+  private rocketPickerEl: HTMLElement;
+  private rocketButtons = new Map<string, HTMLButtonElement>();
   private actionBtn: HTMLButtonElement;
   private actionIconEl: HTMLElement;
   private actionLabelEl: HTMLElement;
 
+  private activeRocketId = '';
+  private lastPhase: FlightPhase = 'PAD_IDLE';
   private lastAction: PrimaryAction = null;
   private lastDisabled = false;
   private lastCountdown: number | null = null;
@@ -112,6 +154,7 @@ export class Hud {
 
   constructor(root: HTMLElement, callbacks: HudCallbacks) {
     this.root = root;
+    this.callbacks = callbacks;
     this.root.innerHTML = `
       <div class="hud-top">
         <div class="hud-status-pill" aria-label="Altitude indicator">
@@ -131,6 +174,7 @@ export class Hud {
       <div class="hud-countdown" aria-live="polite"></div>
 
       <div class="hud-bottom">
+        <div class="rocket-picker is-hidden" role="group" aria-label="Choose rocket"></div>
         <button type="button" class="action-btn is-hidden" id="primary-action-btn">
           <span class="action-btn__icon"></span>
           <span class="action-btn__label"></span>
@@ -144,31 +188,92 @@ export class Hud {
     this.fuelBarFill = this.root.querySelector('.hud-fuel-fill')!;
     this.muteBtn = this.root.querySelector('.hud-mute-btn')!;
     this.countdownEl = this.root.querySelector('.hud-countdown')!;
+    this.rocketPickerEl = this.root.querySelector('.rocket-picker')!;
     this.actionBtn = this.root.querySelector('#primary-action-btn')!;
     this.actionIconEl = this.root.querySelector('.action-btn__icon')!;
     this.actionLabelEl = this.root.querySelector('.action-btn__label')!;
 
     // Strictly isolate HUD touch/pointer events so tapping buttons NEVER jerks OrbitControls!
-    const stopPropagation = (e: Event) => {
-      e.stopPropagation();
-    };
-    for (const el of [this.actionBtn, this.muteBtn]) {
-      el.addEventListener('pointerdown', stopPropagation);
-      el.addEventListener('pointermove', stopPropagation);
-      el.addEventListener('touchstart', stopPropagation, { passive: true });
-      el.addEventListener('touchmove', stopPropagation, { passive: true });
+    for (const el of [this.actionBtn, this.muteBtn, this.rocketPickerEl]) {
+      this.isolatePointerEvents(el);
     }
 
     this.actionBtn.addEventListener('click', (e) => {
       e.stopPropagation();
       if (this.actionBtn.disabled) return;
-      callbacks.onPrimaryAction();
+      this.callbacks.onPrimaryAction();
     });
 
     this.muteBtn.addEventListener('click', (e) => {
       e.stopPropagation();
-      callbacks.onToggleMute();
+      this.callbacks.onToggleMute();
     });
+  }
+
+  private isolatePointerEvents(el: HTMLElement): void {
+    const stopPropagation = (e: Event) => {
+      e.stopPropagation();
+    };
+    el.addEventListener('pointerdown', stopPropagation);
+    el.addEventListener('pointermove', stopPropagation);
+    el.addEventListener('touchstart', stopPropagation, { passive: true });
+    el.addEventListener('touchmove', stopPropagation, { passive: true });
+  }
+
+  private inferRocketIcon(id: string): RocketIconKey {
+    if (id === 'saturnV' || id === 'saturn-v') return 'saturnV';
+    if (id === 'falcon9' || id === 'falcon-9') return 'falcon9';
+    return 'aurora3';
+  }
+
+  public setRocketOptions(
+    options: ReadonlyArray<{ id: string; name: string; icon?: RocketIconKey }>,
+    activeId: string
+  ): void {
+    this.rocketPickerEl.innerHTML = '';
+    this.rocketButtons.clear();
+
+    for (const opt of options) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'rocket-picker__btn';
+      btn.dataset.rocketId = opt.id;
+      btn.setAttribute('aria-label', `Select ${opt.name}`);
+      btn.title = opt.name;
+      btn.innerHTML = ROCKET_ICONS[opt.icon ?? this.inferRocketIcon(opt.id)];
+
+      this.isolatePointerEvents(btn);
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        if (this.lastPhase !== 'PAD_IDLE') return;
+        this.setActiveRocket(opt.id);
+        this.callbacks.onSelectRocket?.(opt.id);
+      });
+
+      this.rocketPickerEl.appendChild(btn);
+      this.rocketButtons.set(opt.id, btn);
+    }
+
+    this.setActiveRocket(activeId);
+    this.syncPickerVisibility();
+  }
+
+  public setActiveRocket(activeId: string): void {
+    this.activeRocketId = activeId;
+    for (const [id, btn] of this.rocketButtons) {
+      const isActive = id === this.activeRocketId;
+      btn.classList.toggle('is-active', isActive);
+      btn.setAttribute('aria-pressed', String(isActive));
+    }
+  }
+
+  private syncPickerVisibility(): void {
+    const visible = this.lastPhase === 'PAD_IDLE' && this.rocketButtons.size > 0;
+    this.rocketPickerEl.classList.toggle('is-hidden', !visible);
+    this.rocketPickerEl.setAttribute('aria-hidden', String(!visible));
+    for (const btn of this.rocketButtons.values()) {
+      btn.tabIndex = visible ? 0 : -1;
+    }
   }
 
   public setMuted(muted: boolean): void {
@@ -201,6 +306,11 @@ export class Hud {
   }
 
   public update(snapshot: FlightSnapshot): void {
+    if (snapshot.phase !== this.lastPhase) {
+      this.lastPhase = snapshot.phase;
+      this.syncPickerVisibility();
+    }
+
     // 1. Compact altitude + phase badge
     this.altitudeText.textContent = this.formatAltitude(snapshot.altitudeMeters);
 

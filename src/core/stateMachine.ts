@@ -115,6 +115,10 @@ export class FlightStateMachine {
     this.spec = spec;
   }
 
+  public setSpec(spec: RocketSpec): void {
+    this.spec = spec;
+  }
+
   public getPhase(): FlightPhase {
     return this.phase;
   }

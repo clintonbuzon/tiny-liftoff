@@ -3,7 +3,7 @@ import './styles.css';
 import { ProceduralAudio } from './core/audio';
 import { FlightPhysics } from './core/physics';
 import { FlightStateMachine, type FlightSnapshot } from './core/stateMachine';
-import { getDefaultRocket } from './rockets/registry';
+import { ROCKET_REGISTRY, getDefaultRocket, getRocketById } from './rockets/registry';
 import type { RocketBuildResult, RocketSpec } from './rockets/types';
 import { CameraRig } from './scene/cameraRig';
 import { FlightEffects } from './scene/effects';
@@ -16,6 +16,7 @@ declare global {
     __TINY_LIFTOFF__?: {
       getSnapshot: () => FlightSnapshot;
       triggerPrimary: () => boolean;
+      selectRocket: (id: string) => void;
       getCameraAngles: () => { azimuth: number; polar: number; distance: number };
       getRocketName: () => string;
     };
@@ -112,7 +113,15 @@ class TinyLiftoffApp {
         const muted = this.audio.toggleMute();
         this.hud.setMuted(muted);
       },
+      onSelectRocket: (id: string) => {
+        this.audio.unlock();
+        this.selectRocket(id);
+      },
     });
+    this.hud.setRocketOptions(
+      ROCKET_REGISTRY.map((r) => ({ id: r.id, name: r.name, icon: r.icon })),
+      this.spec.id
+    );
 
     canvas.addEventListener('pointerdown', (e) => {
       this.audio.unlock();
@@ -135,6 +144,10 @@ class TinyLiftoffApp {
         this.audio.unlock();
         return this.fsm.triggerPrimaryAction();
       },
+      selectRocket: (id: string) => {
+        this.audio.unlock();
+        this.selectRocket(id);
+      },
       getCameraAngles: () => ({
         azimuth: this.cameraRig.controls.getAzimuthalAngle(),
         polar: this.cameraRig.controls.getPolarAngle(),
@@ -142,6 +155,22 @@ class TinyLiftoffApp {
       }),
       getRocketName: () => this.spec.name,
     };
+  }
+
+  public selectRocket(id: string): void {
+    if (this.fsm.getPhase() !== 'PAD_IDLE') return;
+    const nextSpec = getRocketById(id);
+    if (nextSpec.id === this.spec.id) return;
+
+    this.spec = nextSpec;
+    this.fsm.setSpec(nextSpec);
+    this.physics.setSpec(nextSpec);
+    this.physics.reset();
+    this.effects.reset();
+    this.buildAndMountRocket();
+    this.hud.setActiveRocket(nextSpec.id);
+    this.audio.playRocketTapBoop();
+    this.padTapBoopTimer = 0.36;
   }
 
   private buildAndMountRocket(): void {
@@ -172,7 +201,8 @@ class TinyLiftoffApp {
       this.recoveryBeaconHaloMat
     );
     this.recoveryBeaconGroup.add(this.recoveryBeaconHalo);
-    this.recoveryBeaconGroup.position.set(0.54, 4.46, 0);
+    const bp = this.rocketBuild.handles?.beaconPos;
+    this.recoveryBeaconGroup.position.set(bp?.x ?? 0.54, bp?.y ?? 4.46, bp?.z ?? 0);
     this.recoveryBeaconGroup.visible = false;
     this.rocketBuild.stage3.add(this.recoveryBeaconGroup);
 
@@ -222,14 +252,16 @@ class TinyLiftoffApp {
     }
 
     const noseCap = this.rocketBuild.handles?.noseCap;
+    const noseCapY = this.rocketBuild.handles?.noseCapY ?? 4.3;
     if (noseCap) {
-      noseCap.position.set(0, 4.3, 0);
+      noseCap.position.set(0, noseCapY, 0);
       noseCap.rotation.set(0, 0, 0);
       noseCap.visible = true;
       this.rocketBuild.stage3.add(noseCap);
     }
 
-    this.rocketBuild.parachutes.position.set(0, 4.35, 0);
+    const chuteMountY = this.rocketBuild.handles?.chuteMountY ?? 4.35;
+    this.rocketBuild.parachutes.position.set(0, chuteMountY, 0);
     this.rocketBuild.parachutes.rotation.set(0, 0, 0);
     this.rocketBuild.parachutes.scale.setScalar(0.001);
     this.rocketBuild.parachutes.visible = false;
@@ -437,7 +469,7 @@ class TinyLiftoffApp {
       return (s2.heightM + s3.heightM) * 0.5;
     }
     if (snapshot.phase === 'CHUTE_DESCENT') {
-      return 6.6;
+      return this.spec.chuteCenterY ?? 6.6;
     }
     return s3.heightM * 0.48;
   }
@@ -811,6 +843,7 @@ class TinyLiftoffApp {
       spec: this.spec,
       sunDir: SHARED_SUN_DIRECTION,
       chuteReefFactor: liveSnapshot.chuteReefFactor,
+      chuteMountY: this.rocketBuild.handles?.chuteMountY,
     });
 
     // 7. Dynamic lighting, centered 360° camera rig, and synced dual-pass planet camera!

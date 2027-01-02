@@ -236,6 +236,10 @@ export class FlightEffects {
   private readonly colorFlameHot = new THREE.Color(0xfff4cc);
   private readonly colorFlameMid = new THREE.Color(0xff7b24);
   private readonly colorVacPlume = new THREE.Color(0xc48ff2);
+  private readonly colorHydroloxSpark = new THREE.Color(0xb8c8ff);
+  private readonly colorHydroloxAmber = new THREE.Color(0xe6b47a);
+  private readonly colorMethaloxSpark = new THREE.Color(0xa682ff);
+  private readonly colorSolidSpark = new THREE.Color(0xffffff);
   private readonly colorPlasmaSpark = new THREE.Color(0xff9e3b);
   private readonly colorSplashMist = new THREE.Color(0xdce6ec);
   private readonly colorSplashWhite = new THREE.Color(0xf4f9fc);
@@ -268,6 +272,7 @@ export class FlightEffects {
         uTime: { value: 0 },
         uIntensity: { value: 0 },
         uVacuum: { value: 0 },
+        uOpacityScale: { value: 1.0 },
         uColorInner: { value: new THREE.Color(0xfff2c6) },
         uColorOuter: { value: new THREE.Color(0xff6b1a) },
       },
@@ -299,6 +304,7 @@ export class FlightEffects {
         uniform float uTime;
         uniform float uIntensity;
         uniform float uVacuum;
+        uniform float uOpacityScale;
         uniform vec3 uColorInner;
         uniform vec3 uColorOuter;
         void main() {
@@ -307,7 +313,7 @@ export class FlightEffects {
           float lengthFade = smoothstep(1.0, 0.06, distDown) * smoothstep(0.0, 0.03, distDown);
           float diamonds = 0.86 + 0.14 * sin(distDown * 26.0 - uTime * 36.0);
           vec3 col = mix(uColorInner, uColorOuter, smoothstep(0.04, 0.62, distDown));
-          float alpha = viewFactor * lengthFade * diamonds * uIntensity * (0.94 - uVacuum * 0.16);
+          float alpha = clamp(viewFactor * lengthFade * diamonds * uIntensity * (0.94 - uVacuum * 0.16) * uOpacityScale, 0.0, 1.0);
           gl_FragColor = vec4(col * 1.55, alpha);
         }
       `,
@@ -327,6 +333,8 @@ export class FlightEffects {
       uniforms: {
         uTime: { value: 0 },
         uIntensity: { value: 0 },
+        uOpacityScale: { value: 1.0 },
+        uColorCore: { value: new THREE.Color(1.0, 0.96, 0.82) },
         uColorMid: { value: new THREE.Color(0xff9d3b) },
       },
       vertexShader: /* glsl */ `
@@ -345,13 +353,16 @@ export class FlightEffects {
         varying vec2 vUv;
         uniform float uTime;
         uniform float uIntensity;
+        uniform float uOpacityScale;
+        uniform vec3 uColorCore;
         uniform vec3 uColorMid;
         void main() {
           float distDown = 1.0 - vUv.y;
           float mach = 0.88 + 0.12 * sin(distDown * 32.0 - uTime * 48.0);
           float fade = smoothstep(1.0, 0.08, distDown);
-          vec3 col = mix(vec3(1.0, 0.96, 0.82), uColorMid, smoothstep(0.08, 0.72, distDown));
-          gl_FragColor = vec4(col * 1.75, fade * mach * uIntensity * 0.95);
+          vec3 col = mix(uColorCore, uColorMid, smoothstep(0.08, 0.72, distDown));
+          float alpha = clamp(fade * mach * uIntensity * 0.95 * uOpacityScale, 0.0, 1.0);
+          gl_FragColor = vec4(col * 1.75, alpha);
         }
       `,
     });
@@ -370,6 +381,8 @@ export class FlightEffects {
       uniforms: {
         uTime: { value: 0 },
         uIntensity: { value: 0 },
+        uColor: { value: new THREE.Color(1.0, 0.98, 0.9) },
+        uIntensityBoost: { value: 2.0 },
       },
       vertexShader: /* glsl */ `
         varying vec2 vUv;
@@ -382,11 +395,13 @@ export class FlightEffects {
         varying vec2 vUv;
         uniform float uTime;
         uniform float uIntensity;
+        uniform vec3 uColor;
+        uniform float uIntensityBoost;
         void main() {
           float distDown = 1.0 - vUv.y;
           float pulse = 0.9 + 0.1 * sin(distDown * 34.0 - uTime * 54.0);
           float alpha = smoothstep(1.0, 0.0, distDown) * uIntensity * pulse;
-          gl_FragColor = vec4(vec3(1.0, 0.98, 0.9) * 2.0, alpha);
+          gl_FragColor = vec4(uColor * uIntensityBoost, alpha);
         }
       `,
     });
@@ -773,14 +788,14 @@ export class FlightEffects {
     this.chuteShadowMesh.visible = false;
     this.root.add(this.chuteShadowMesh);
 
-    // Match exact canopy apex vent positions from aurora3.ts (parachutes y=4.35, lineLength=9.5, radius=3.15*0.82, spread~0.35)
+    // Canopy apex-vent offsets relative to chuteMountY (aurora3 defaults to chuteMountY=4.35, lineLength=9.5, radius=3.15*0.82, spread~0.35)
     const apexDist = 9.5 + 3.15 * 0.82 * Math.cos(0.08);
     const spreadAngle = 0.35;
     const apexRadial = apexDist * Math.sin(spreadAngle);
-    const apexY = 4.35 + apexDist * Math.cos(spreadAngle);
+    const apexRelY = apexDist * Math.cos(spreadAngle);
     this.chuteApexOffsets = [0, 1, 2].map((i) => {
       const az = (i * Math.PI * 2) / 3 + Math.PI / 6;
-      return new THREE.Vector3(Math.cos(az) * apexRadial, apexY, -Math.sin(az) * apexRadial);
+      return new THREE.Vector3(Math.cos(az) * apexRadial, apexRelY, -Math.sin(az) * apexRadial);
     });
   }
 
@@ -1285,6 +1300,7 @@ export class FlightEffects {
       pitchRad?: number;
       sunDir?: THREE.Vector3;
       chuteReefFactor?: number;
+      chuteMountY?: number;
       spec: RocketSpec;
     }
   ): void {
@@ -1303,6 +1319,7 @@ export class FlightEffects {
       pitchRad,
       sunDir,
       chuteReefFactor,
+      chuteMountY,
       spec,
     } = params;
     const safeDt = Math.min(Math.max(dt, 0), 0.05);
@@ -1334,10 +1351,12 @@ export class FlightEffects {
       rocketQuat,
       verticalSpeedMps,
       sunDir,
-      chuteReefFactor
+      chuteReefFactor,
+      chuteMountY
     );
 
     // 1. Multi-layer volumetric rocket fire (attached in rocket local frame so it tilts sideways seamlessly!)
+    const activePlumeStyle = spec?.stages?.[isStage2 ? 1 : 0]?.plumeStyle;
     const showPlume =
       throttle > 0.02 && (phase === 'COUNTDOWN' || phase === 'STAGE1_ASCENT' || phase === 'STAGE2_ASCENT');
     this.plumeGroup.visible = showPlume;
@@ -1356,16 +1375,73 @@ export class FlightEffects {
       this.plumeMidMat.uniforms.uTime.value = timeSec;
       this.plumeMidMat.uniforms.uIntensity.value = throttle;
 
-      if (isStage2) {
+      let flareOpacity = 0.94;
+      if (activePlumeStyle === 'kerolox') {
+        this.plumeOuterMat.uniforms.uColorInner.value.setHex(0xfff4cc);
+        this.plumeOuterMat.uniforms.uColorOuter.value.setHex(0xff6b1a);
+        this.plumeOuterMat.uniforms.uOpacityScale.value = 1.0;
+        this.plumeMidMat.uniforms.uColorCore.value.setHex(0xfff4a8);
+        this.plumeMidMat.uniforms.uColorMid.value.setHex(0xff9b36);
+        this.plumeMidMat.uniforms.uOpacityScale.value = 1.0;
+        this.plumeCoreMat.uniforms.uColor.value.setHex(0xfff2a6);
+        this.plumeCoreMat.uniforms.uIntensityBoost.value = 2.05;
+        this.nozzleFlareMat.color.setHex(0xffd088);
+        flareOpacity = 0.94;
+      } else if (activePlumeStyle === 'hydrolox') {
+        this.plumeOuterMat.uniforms.uColorInner.value.setHex(0xd6e2ff);
+        this.plumeOuterMat.uniforms.uColorOuter.value.setHex(0xdca066);
+        this.plumeOuterMat.uniforms.uOpacityScale.value = 0.62;
+        this.plumeMidMat.uniforms.uColorCore.value.setHex(0xebe6ff);
+        this.plumeMidMat.uniforms.uColorMid.value.setHex(0xa3b3ff);
+        this.plumeMidMat.uniforms.uOpacityScale.value = 0.56;
+        this.plumeCoreMat.uniforms.uColor.value.setHex(0xeef0ff);
+        this.plumeCoreMat.uniforms.uIntensityBoost.value = 1.45;
+        this.nozzleFlareMat.color.setHex(0xc8c4ff);
+        flareOpacity = 0.72;
+      } else if (activePlumeStyle === 'methalox') {
+        this.plumeOuterMat.uniforms.uColorInner.value.setHex(0xeadcff);
+        this.plumeOuterMat.uniforms.uColorOuter.value.setHex(0x6e4aff);
+        this.plumeOuterMat.uniforms.uOpacityScale.value = 0.96;
+        this.plumeMidMat.uniforms.uColorCore.value.setHex(0xf3ebff);
+        this.plumeMidMat.uniforms.uColorMid.value.setHex(0xa682ff);
+        this.plumeMidMat.uniforms.uOpacityScale.value = 1.0;
+        this.plumeCoreMat.uniforms.uColor.value.setHex(0xdfd0ff);
+        this.plumeCoreMat.uniforms.uIntensityBoost.value = 2.1;
+        this.nozzleFlareMat.color.setHex(0xc1a8ff);
+        flareOpacity = 0.92;
+      } else if (activePlumeStyle === 'solid') {
+        this.plumeOuterMat.uniforms.uColorInner.value.setHex(0xffffff);
+        this.plumeOuterMat.uniforms.uColorOuter.value.setHex(0xffcb66);
+        this.plumeOuterMat.uniforms.uOpacityScale.value = 1.15;
+        this.plumeMidMat.uniforms.uColorCore.value.setHex(0xffffff);
+        this.plumeMidMat.uniforms.uColorMid.value.setHex(0xffe49e);
+        this.plumeMidMat.uniforms.uOpacityScale.value = 1.12;
+        this.plumeCoreMat.uniforms.uColor.value.setHex(0xffffff);
+        this.plumeCoreMat.uniforms.uIntensityBoost.value = 2.5;
+        this.nozzleFlareMat.color.setHex(0xfff2c6);
+        flareOpacity = 1.0;
+      } else if (isStage2) {
         this.plumeOuterMat.uniforms.uColorInner.value.setHex(0xfff0dc);
         this.plumeOuterMat.uniforms.uColorOuter.value.setHex(0xb27af0);
+        this.plumeOuterMat.uniforms.uOpacityScale.value = 1.0;
+        this.plumeMidMat.uniforms.uColorCore.value.setRGB(1.0, 0.96, 0.82);
         this.plumeMidMat.uniforms.uColorMid.value.setHex(0xd8a8ff);
+        this.plumeMidMat.uniforms.uOpacityScale.value = 1.0;
+        this.plumeCoreMat.uniforms.uColor.value.setRGB(1.0, 0.98, 0.9);
+        this.plumeCoreMat.uniforms.uIntensityBoost.value = 2.0;
         this.nozzleFlareMat.color.setHex(0xf3d4ff);
+        flareOpacity = 0.94;
       } else {
         this.plumeOuterMat.uniforms.uColorInner.value.setHex(0xfff4cc);
         this.plumeOuterMat.uniforms.uColorOuter.value.setHex(0xff6b1a);
+        this.plumeOuterMat.uniforms.uOpacityScale.value = 1.0;
+        this.plumeMidMat.uniforms.uColorCore.value.setRGB(1.0, 0.96, 0.82);
         this.plumeMidMat.uniforms.uColorMid.value.setHex(0xff9b36);
+        this.plumeMidMat.uniforms.uOpacityScale.value = 1.0;
+        this.plumeCoreMat.uniforms.uColor.value.setRGB(1.0, 0.98, 0.9);
+        this.plumeCoreMat.uniforms.uIntensityBoost.value = 2.0;
         this.nozzleFlareMat.color.setHex(0xffd088);
+        flareOpacity = 0.94;
       }
 
       this.plumeCoreMat.uniforms.uTime.value = timeSec;
@@ -1373,7 +1449,7 @@ export class FlightEffects {
 
       const flareScale = (isStage2 ? 5.2 : 6.8) * (0.94 + 0.06 * Math.sin(timeSec * 52));
       this.nozzleFlareSprite.scale.set(flareScale / width, flareScale / Math.max(1, length), 1);
-      this.nozzleFlareMat.opacity = 0.94 * throttle;
+      this.nozzleFlareMat.opacity = flareOpacity * throttle;
     }
 
     // 2. Incandescent re-entry plasma bow shock (attached in capsule local frame!)
@@ -1386,10 +1462,17 @@ export class FlightEffects {
 
     // 3. Pad cryo-vapor wisps on PAD_IDLE & COUNTDOWN
     if (phase === 'PAD_IDLE' || phase === 'COUNTDOWN') {
+      const ventX = spec?.cryoVentPos?.x ?? 1.68;
+      const ventY = spec?.cryoVentPos?.y ?? 13.5;
+      const ventZ = spec?.cryoVentPos?.z ?? 0;
       this.emitAccumCryo += dt * 18;
       while (this.emitAccumCryo >= 1) {
         this.emitAccumCryo -= 1;
-        this.tmpPos.set(1.68, 13.5 + (Math.random() - 0.5) * 1.4, (Math.random() - 0.5) * 0.45);
+        this.tmpPos.set(
+          ventX,
+          ventY + (Math.random() - 0.5) * 1.4,
+          ventZ + (Math.random() - 0.5) * 0.45
+        );
         this.tmpVel.set(2.4 + Math.random() * 1.5, -0.35 + Math.random() * 0.65, (Math.random() - 0.5) * 0.7);
         this.spawnSmoke(
           this.tmpPos,
@@ -1454,13 +1537,29 @@ export class FlightEffects {
         this.tmpVel.set((Math.random() - 0.5) * 3.2, -30 - Math.random() * 24, (Math.random() - 0.5) * 3.2);
         this.tmpPos.applyQuaternion(rocketQuat).add(rocketWorldPos);
         this.tmpVel.applyQuaternion(rocketQuat);
+        let sparkColor: THREE.Color;
+        if (activePlumeStyle === 'kerolox') {
+          sparkColor = Math.random() > 0.35 ? this.colorFlameHot : this.colorFlameMid;
+        } else if (activePlumeStyle === 'hydrolox') {
+          sparkColor = Math.random() > 0.28 ? this.colorHydroloxSpark : this.colorHydroloxAmber;
+        } else if (activePlumeStyle === 'methalox') {
+          sparkColor = Math.random() > 0.35 ? this.colorMethaloxSpark : this.colorVacPlume;
+        } else if (activePlumeStyle === 'solid') {
+          sparkColor = Math.random() > 0.35 ? this.colorSolidSpark : this.colorFlameHot;
+        } else {
+          sparkColor = isStage2
+            ? this.colorVacPlume
+            : Math.random() > 0.35
+              ? this.colorFlameHot
+              : this.colorFlameMid;
+        }
         this.spawnSpark(
           this.tmpPos,
           this.tmpVel,
           0.36 + Math.random() * 0.24,
           isStage2 ? 0.72 : 0.92,
           0.08,
-          isStage2 ? this.colorVacPlume : Math.random() > 0.35 ? this.colorFlameHot : this.colorFlameMid
+          sparkColor
         );
       }
     }
@@ -2081,7 +2180,8 @@ export class FlightEffects {
     rocketQuat: THREE.Quaternion,
     verticalSpeedMps: number | undefined,
     sunDir: THREE.Vector3 | undefined,
-    chuteReefFactor: number | undefined
+    chuteReefFactor: number | undefined,
+    chuteMountY: number | undefined
   ): void {
     const reef = THREE.MathUtils.clamp(chuteReefFactor ?? 1, 0, 1);
 
@@ -2127,6 +2227,7 @@ export class FlightEffects {
 
     // 2. Whisper-subtle canopy apex-vent air wisps strictly anchored to the 3 vents (no lines, no cage)
     if (phase === 'CHUTE_DESCENT' && altitudeMeters > 8) {
+      const mountY = chuteMountY ?? 4.35;
       const openScale = THREE.MathUtils.lerp(0.56, 1.0, reef);
       const altFade = THREE.MathUtils.clamp((altitudeMeters - 8) / 24, 0, 1);
       const absVy = Math.abs(verticalSpeedMps ?? 20);
@@ -2137,7 +2238,7 @@ export class FlightEffects {
         const offset = this.chuteApexOffsets[this.chuteApexIndex++ % 3];
         this.tmpPos.set(
           offset.x * openScale + (Math.random() - 0.5) * 0.26,
-          offset.y + (Math.random() - 0.5) * 0.18,
+          mountY + offset.y + (Math.random() - 0.5) * 0.18,
           offset.z * openScale + (Math.random() - 0.5) * 0.26
         );
         this.tmpPos.applyQuaternion(rocketQuat).add(rocketWorldPos);
